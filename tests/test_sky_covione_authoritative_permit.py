@@ -160,6 +160,7 @@ def test_pipeline_scopes_authoritative_policy_to_exact_company_and_product(monke
 
     assert target.judge_engine.permit_policy is not None
     assert target.judge_engine.permit_policy.authoritative is True
+    assert target.judge_engine.permit_policy.evaluation_mode == "deterministic_first"
     assert [path.name for path in target.permit_store.permit_pdf_paths] == [
         "sky_covione_multidose.pdf"
     ]

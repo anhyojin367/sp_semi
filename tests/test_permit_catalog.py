@@ -2,7 +2,16 @@ import hashlib
 import json
 from pathlib import Path
 
-from sp_pdf_judger.permit_catalog import resolve_permits
+import pytest
+
+import sp_pdf_judger.permit_catalog as permit_catalog
+from sp_pdf_judger.permit_catalog import (
+    PermitPolicy,
+    ResolvedPermit,
+    permit_hash_map,
+    resolve_permits,
+    resolve_submission_permits,
+)
 
 
 def _catalog(tmp_path: Path, *, sha256: str) -> Path:
@@ -115,3 +124,208 @@ def test_explicit_catalog_document_still_produces_authoritative_policy(tmp_path)
     assert result.policy is not None
     assert result.policy.authoritative is True
     assert result.paths == (catalog_file.resolve(),)
+
+
+def test_five_argument_policy_defaults_to_legacy_evaluation_mode():
+    """Catch new policy modes breaking callers that use the original constructor."""
+    policy = PermitPolicy("fixture", True, True, True, "auto")
+
+    assert policy.evaluation_mode == "legacy"
+
+
+def test_non_target_catalog_policies_remain_legacy(tmp_path):
+    """Catch an accidental default-mode flip while activating SkyCovione only."""
+    catalog_path = Path(permit_catalog.__file__).parent / "permits" / "catalog.json"
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    target_policy_id = "sk_bioscience_sky_covione_multidose"
+
+    other_policies = [
+        entry
+        for entry in catalog["permits"]
+        if entry["policy_id"] != target_policy_id
+    ]
+
+    assert all(
+        resolve_permits([], entry["companies"][0], entry["products"][0]).policy.evaluation_mode
+        == "legacy"
+        for entry in other_policies
+    )
+    # The shipped catalog currently contains only the target. Also exercise a
+    # valid non-target entry so this default-mode check is never vacuous.
+    package = _catalog(tmp_path, sha256="85441a43c7cb9f242a5c20c6648026689c795ad4e8321e215bf68d48fc9a4b1c")
+    result = resolve_permits([], "SK bioscience", "SKYCovione", package)
+    assert result.catalog_valid is True
+    assert result.policy.policy_id == "fixture_policy"
+    assert result.policy.evaluation_mode == "legacy"
+
+
+def test_resolution_exposes_one_precomputed_hash_per_canonical_valid_path_in_order(tmp_path):
+    """Catch path/hash drift or duplicate hashes after canonical resolution."""
+    package = _catalog(tmp_path, sha256="85441a43c7cb9f242a5c20c6648026689c795ad4e8321e215bf68d48fc9a4b1c")
+    explicit = tmp_path / "explicit.pdf"
+    explicit.write_bytes(b"explicit")
+    catalog_file = package / "permits" / "documents" / "fixture.pdf"
+
+    result = resolve_permits([explicit, explicit], "SK bioscience", "SKYCovione", package)
+
+    expected_paths = (explicit.resolve(), catalog_file.resolve())
+    expected_hashes = (
+        hashlib.sha256(b"explicit").hexdigest(),
+        hashlib.sha256(b"permit").hexdigest(),
+    )
+    assert result.paths == expected_paths
+    assert result.content_hashes == tuple(zip(expected_paths, expected_hashes))
+    assert permit_hash_map(result) == dict(zip(expected_paths, expected_hashes))
+
+
+def test_resolution_hashes_each_valid_path_once(monkeypatch, tmp_path):
+    """Catch re-reading the catalog permit to separately build its hash tuple."""
+    package = _catalog(tmp_path, sha256="85441a43c7cb9f242a5c20c6648026689c795ad4e8321e215bf68d48fc9a4b1c")
+    explicit = tmp_path / "explicit.pdf"
+    explicit.write_bytes(b"explicit")
+    catalog_file = (package / "permits" / "documents" / "fixture.pdf").resolve()
+    calls: list[Path] = []
+    real_sha256 = permit_catalog._sha256
+
+    def count_hashes(path: Path) -> str:
+        calls.append(path.resolve())
+        return real_sha256(path)
+
+    monkeypatch.setattr(permit_catalog, "_sha256", count_hashes)
+
+    result = resolve_permits([explicit, catalog_file], "SK bioscience", "SKYCovione", package)
+
+    assert result.paths == (explicit.resolve(), catalog_file)
+    assert calls.count(explicit.resolve()) == 1
+    assert calls.count(catalog_file) == 1
+
+
+def test_invalid_explicit_path_is_excluded_from_hashes_with_a_safe_error(tmp_path):
+    """Catch missing permits leaking into the hash contract without diagnostics."""
+    valid = tmp_path / "valid.pdf"
+    missing = tmp_path / "missing.pdf"
+    valid.write_bytes(b"valid")
+
+    result = resolve_permits([valid, missing], None, None, tmp_path)
+
+    assert result.paths == (valid.resolve(),)
+    assert result.content_hashes == ((valid.resolve(), hashlib.sha256(b"valid").hexdigest()),)
+    assert any("missing" in error for error in result.errors)
+
+
+def test_submission_resolution_uses_precomputed_hashes_and_excludes_missing_paths(tmp_path):
+    """Catch linked-permit resolutions diverging from the common hash contract."""
+    valid = tmp_path / "valid.pdf"
+    missing = tmp_path / "missing.pdf"
+    valid.write_bytes(b"valid")
+
+    result = resolve_submission_permits([valid, missing], "company", "product", tmp_path)
+
+    assert result.paths == (valid.resolve(),)
+    assert result.content_hashes == ((valid.resolve(), hashlib.sha256(b"valid").hexdigest()),)
+    assert any("missing" in error for error in result.errors)
+
+
+def test_permit_hash_map_rejects_conflicting_canonical_duplicates(tmp_path):
+    """Catch a later duplicate silently overwriting a previously trusted digest."""
+    path = tmp_path / "permit.pdf"
+    path.write_bytes(b"permit")
+    equivalent = path.parent / "." / path.name
+    resolution = ResolvedPermit(
+        policy=None,
+        paths=(),
+        fingerprint="fixture",
+        errors=(),
+        content_hashes=((path, "a" * 64), (equivalent, "b" * 64)),
+    )
+
+    with pytest.raises(ValueError, match="conflicting content hashes"):
+        permit_hash_map(resolution)
+
+
+@pytest.mark.parametrize("resolver", [resolve_permits, resolve_submission_permits])
+def test_unreadable_permit_is_omitted_with_safe_error(resolver, monkeypatch, tmp_path):
+    """Catch exposing OS diagnostics or retaining unreadable paths as trusted."""
+    valid = tmp_path / "valid.pdf"
+    rejected = tmp_path / "private" / "unreadable.pdf"
+    rejected.parent.mkdir()
+    valid.write_bytes(b"valid")
+    rejected.write_bytes(b"unreadable")
+    real_open = Path.open
+
+    def fail_rejected_read(path, *args, **kwargs):
+        if path == rejected:
+            raise PermissionError(f"sensitive OS diagnostic: {rejected}")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_rejected_read)
+    result = resolver([valid, rejected], None, None, tmp_path)
+
+    assert result.paths == (valid.resolve(),)
+    assert result.content_hashes == ((valid.resolve(), hashlib.sha256(b"valid").hexdigest()),)
+    assert len(result.errors) == 1
+    assert "unreadable.pdf" in result.errors[0]
+    assert str(tmp_path) not in result.errors[0]
+    assert "sensitive OS diagnostic" not in result.errors[0]
+
+
+@pytest.mark.parametrize("failure", ["missing", "mismatch", "unreadable"])
+def test_rejected_catalog_permit_has_no_digest_and_safe_error(failure, monkeypatch, tmp_path):
+    """Catch rejected catalog content entering the trusted hashes or leaking paths."""
+    package = _catalog(tmp_path, sha256="0" * 64)
+    rejected = package / "permits" / "documents" / "fixture.pdf"
+    if failure == "missing":
+        rejected.unlink()
+    elif failure == "unreadable":
+        real_open = Path.open
+
+        def fail_rejected_read(path, *args, **kwargs):
+            if path == rejected:
+                raise PermissionError(f"sensitive OS diagnostic: {rejected}")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", fail_rejected_read)
+
+    result = resolve_permits([rejected], "SK bioscience", "SKYCovione", package)
+
+    assert result.catalog_valid is False
+    assert result.paths == ()
+    assert result.content_hashes == ()
+    assert result.errors
+    assert all(str(tmp_path) not in error for error in result.errors)
+    assert all("sensitive OS diagnostic" not in error for error in result.errors)
+
+
+def test_submission_reads_each_canonical_path_once_in_input_order(monkeypatch, tmp_path):
+    """Catch duplicate linked-permit reads or path/hash order changes."""
+    first, second = tmp_path / "first.pdf", tmp_path / "second.pdf"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    equivalent = tmp_path / ".." / tmp_path.name / first.name
+    reads = []
+    real_open = Path.open
+
+    def count_reads(path, *args, **kwargs):
+        if args and args[0] == "rb":
+            reads.append(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", count_reads)
+    result = resolve_submission_permits([first, second, equivalent], "company", "product", tmp_path)
+
+    assert reads == [first.resolve(), second.resolve()]
+    assert result.paths == (first.resolve(), second.resolve())
+    assert result.content_hashes == (
+        (first.resolve(), hashlib.sha256(b"first").hexdigest()),
+        (second.resolve(), hashlib.sha256(b"second").hexdigest()),
+    )
+    assert result.policy.evaluation_mode == "legacy"
+
+
+def test_permit_hash_map_accepts_identical_canonical_duplicates(tmp_path):
+    """Catch rejecting harmless duplicate spellings or returning noncanonical keys."""
+    path = tmp_path / "permit.pdf"
+    equivalent = tmp_path / ".." / tmp_path.name / path.name
+    resolution = ResolvedPermit(None, (), "fixture", (), content_hashes=((path, "a" * 64), (equivalent, "a" * 64)))
+
+    assert permit_hash_map(resolution) == {path.resolve(): "a" * 64}

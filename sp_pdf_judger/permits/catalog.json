@@ -9,7 +9,8 @@
       "authoritative": true,
       "ignore_section_numbers": true,
       "require_llm": true,
-      "ocr_mode": "auto"
+      "ocr_mode": "auto",
+      "evaluation_mode": "deterministic_first"
     }
   ]
 }
