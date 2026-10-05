@@ -19,7 +19,9 @@ from sp_pdf_judger.permit_index import (
     PERMIT_PARSER_SCHEMA_VERSION,
     PermitIndexConfig,
     PermitIndexSnapshot,
+    build_condition_manifest,
     build_permit_index_key,
+    permit_index_config,
     build_permit_search_index,
     load_or_build_permit_index,
     permit_index_root,
@@ -62,6 +64,7 @@ def _snapshot(pdf_sha256: str, source_file: str = "permit.pdf") -> PermitIndexSn
         page_errors=(),
         search_index=build_permit_search_index(chunks),
         build_diagnostics=(("page_count", len(PAGES)),),
+        condition_manifest=build_condition_manifest(chunks, conditions),
     )
 
 
@@ -126,6 +129,14 @@ def test_key_has_no_path_filename_mtime_alias_or_verdict_policy_input(tmp_path: 
     os.utime(first, (1, 1))
     after = build_permit_index_key(pdf_sha256=_sha(second), config=_config())
     assert before == after
+
+
+def test_runtime_policy_flags_do_not_duplicate_raw_evidence_index() -> None:
+    baseline = PermitPolicy("same-policy", True, True, True, "auto", "legacy")
+    runtime_only_changes = PermitPolicy(
+        "same-policy", False, False, False, "auto", "deterministic_first"
+    )
+    assert permit_index_config(runtime_only_changes) == permit_index_config(baseline)
 
 
 def test_first_build_then_warm_load_round_trips_all_typed_evidence(
@@ -283,6 +294,39 @@ def test_truncated_json_is_rebuilt(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         builder=builder, config=_config(),
     )
     assert calls == 1 and loaded.failure_code is None and loaded.cache_hit is False
+
+
+def test_removed_condition_array_is_rejected_and_rebuilt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf = tmp_path / "permit.pdf"
+    pdf.write_bytes(b"condition deletion fixture")
+    root = tmp_path / "index"
+    monkeypatch.setenv("SP_PERMIT_INDEX_DIR", str(root))
+    digest = _sha(pdf)
+    built = load_or_build_permit_index(
+        pdf_path=pdf, pdf_sha256=digest, policy=POLICY,
+        builder=lambda: _snapshot(digest), config=_config(),
+    )
+    entry = root / "entries" / f"{built.key}.json"
+    payload = json.loads(entry.read_text(encoding="utf-8"))
+    assert payload["conditions"]
+    payload["conditions"] = []
+    entry.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    rebuilds = 0
+
+    def rebuild() -> PermitIndexSnapshot:
+        nonlocal rebuilds
+        rebuilds += 1
+        return _snapshot(digest)
+
+    loaded = load_or_build_permit_index(
+        pdf_path=pdf, pdf_sha256=digest, policy=POLICY,
+        builder=rebuild, config=_config(),
+    )
+    assert rebuilds == 1
+    assert loaded.cache_hit is False and loaded.failure_code is None
+    assert loaded.snapshot is not None and loaded.snapshot.conditions
 
 
 def test_builder_source_change_publishes_nothing(

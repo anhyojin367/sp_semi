@@ -11,6 +11,7 @@ from sp_pdf_judger.permit_catalog import PermitPolicy
 from sp_pdf_judger.permit_conditions import parse_permit_conditions
 from sp_pdf_judger.permit_index import (
     PermitIndexSnapshot,
+    build_condition_manifest,
     build_permit_search_index,
     load_or_build_permit_index,
 )
@@ -43,6 +44,7 @@ def builder() -> PermitIndexSnapshot:
         page_errors=(),
         search_index=build_permit_search_index(chunks),
         build_diagnostics=(("page_count", 1),),
+        condition_manifest=build_condition_manifest(chunks, conditions),
     )
 
 

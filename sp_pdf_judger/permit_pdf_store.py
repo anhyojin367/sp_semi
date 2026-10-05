@@ -11,6 +11,7 @@ from .permit_catalog import PermitPolicy
 from .permit_conditions import parse_permit_conditions
 from .permit_index import (
     PermitIndexSnapshot,
+    build_condition_manifest,
     build_permit_search_index,
     load_or_build_permit_index,
 )
@@ -231,6 +232,7 @@ class PermitPdfStore:
                 page_errors=page_errors,
                 search_index=build_permit_search_index(chunks),
                 build_diagnostics=diagnostics,
+                condition_manifest=build_condition_manifest(chunks, conditions),
             )
 
         loaded = self.permit_index_loader(

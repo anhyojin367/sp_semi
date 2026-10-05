@@ -30,7 +30,7 @@ from .permit_source_ownership import (
 from .utils import clean_text
 
 
-PERMIT_INDEX_SCHEMA_VERSION = 1
+PERMIT_INDEX_SCHEMA_VERSION = 2
 OCR_IMPLEMENTATION_VERSION = "permit-ocr-v2"
 PERMIT_PARSER_SCHEMA_VERSION = "permit-chunks-v2"
 _VALID_PAGE_SOURCES = {"native", "windows_ocr", "tesseract", "unreadable"}
@@ -77,6 +77,7 @@ class PermitIndexKey:
 
 
 PermitSearchIndexEntry = tuple[str, str, tuple[str, ...]]
+PermitConditionManifestEntry = tuple[str, tuple[str, ...]]
 PermitPageError = tuple[int, str]
 PermitDiagnostic = tuple[str, str | bool | int]
 
@@ -91,6 +92,7 @@ class PermitIndexSnapshot:
     page_errors: tuple[PermitPageError, ...]
     search_index: tuple[PermitSearchIndexEntry, ...]
     build_diagnostics: tuple[PermitDiagnostic, ...]
+    condition_manifest: tuple[PermitConditionManifestEntry, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -120,11 +122,9 @@ def permit_index_root() -> Path:
 def permit_index_config(policy: PermitPolicy | None) -> PermitIndexConfig:
     projection: tuple[tuple[str, str | bool | int], ...] = ()
     if policy is not None:
-        projection = (
-            ("authoritative", policy.authoritative),
-            ("ignore_section_numbers", policy.ignore_section_numbers),
-            ("policy_id", policy.policy_id),
-        )
+        # These snapshots contain raw evidence structure. Runtime judgement,
+        # scoring, and section-number matching flags do not change that data.
+        projection = (("policy_id", policy.policy_id),)
     return PermitIndexConfig(
         ocr_mode=policy.ocr_mode if policy is not None else "auto",
         structure_policy=projection,
@@ -175,6 +175,21 @@ def build_permit_search_index(chunks: tuple[PermitChunk, ...] | list[PermitChunk
         key = (_raw_key(chunk.normalized_stage_path), _raw_key(chunk.normalized_test_name or chunk.title))
         grouped.setdefault(key, []).append(chunk.evidence_id)
     return tuple((stage, test, tuple(ids)) for (stage, test), ids in grouped.items())
+
+
+def build_condition_manifest(
+    chunks: tuple[PermitChunk, ...] | list[PermitChunk],
+    conditions: tuple[PermitCondition, ...] | list[PermitCondition],
+) -> tuple[PermitConditionManifestEntry, ...]:
+    """Freeze exact ordered condition coverage, including empty chunk sets."""
+    by_evidence: dict[str, list[str]] = {chunk.evidence_id: [] for chunk in chunks}
+    for condition in conditions:
+        if condition.evidence_id in by_evidence:
+            by_evidence[condition.evidence_id].append(condition.condition_id)
+    return tuple(
+        (chunk.evidence_id, tuple(by_evidence[chunk.evidence_id]))
+        for chunk in chunks
+    )
 
 
 def _canonical_decimal(value: Decimal) -> str:
@@ -287,6 +302,15 @@ def _validate_snapshot(
         # A child graph must remain local to the same immutable evidence node.
         if any(by_condition[child].evidence_id != condition.evidence_id for child in condition.children):
             return False
+    expected_manifest = build_condition_manifest(snapshot.chunks, snapshot.conditions)
+    if snapshot.condition_manifest != expected_manifest:
+        return False
+    if tuple(
+        condition_id
+        for _, condition_ids in snapshot.condition_manifest
+        for condition_id in condition_ids
+    ) != tuple(condition.condition_id for condition in snapshot.conditions):
+        return False
     expected_search = build_permit_search_index(snapshot.chunks)
     if snapshot.search_index != expected_search:
         return False
@@ -362,6 +386,10 @@ def _snapshot_payload(
         "build_diagnostics": [
             {"key": diag_key, "value": value}
             for diag_key, value in snapshot.build_diagnostics
+        ],
+        "condition_manifest": [
+            {"evidence_id": evidence_id, "condition_ids": list(condition_ids)}
+            for evidence_id, condition_ids in snapshot.condition_manifest
         ],
     }
 
@@ -501,6 +529,13 @@ def _deserialize_snapshot(
                 _require_dict(item)["value"],  # type: ignore[arg-type]
             )
             for item in _require_list(raw.get("build_diagnostics"))
+        ),
+        condition_manifest=tuple(
+            (
+                _require_dict(item)["evidence_id"],  # type: ignore[arg-type]
+                tuple(_require_list(_require_dict(item).get("condition_ids"))),  # type: ignore[arg-type]
+            )
+            for item in _require_list(raw.get("condition_manifest"))
         ),
     )
     if not _validate_snapshot(
