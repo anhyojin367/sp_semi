@@ -177,3 +177,48 @@ def test_unsupported_alternatives_remain_unparsed_not_mandatory_conjunctions(tex
     assert len(result) == 1
     assert result[0].kind == "unparsed" and result[0].mandatory
     assert result[0].quote == text
+
+
+@pytest.mark.parametrize("text", [
+    "3일 혹은 5일이어야 한다.",
+    "3일 또는 5일",
+    "3일 혹은 5일",
+    "음성 또는 양성",
+    "3일이거나 5일이어야 한다.",
+    "3일 내지 5일이어야 한다.",
+    "요막강 내 접종의 경우, 3일 혹은 5일",
+])
+def test_all_unsupported_alternative_criteria_retain_one_scoped_mandate(text):
+    # Break caught: unmatched OR spelling becomes AND, or a bare criterion disappears.
+    result = parse_permit_conditions(chunk(text))
+    assert len(result) == 1
+    condition = result[0]
+    assert (condition.kind, condition.metric_key, condition.mandatory) == ("unparsed", "unparsed", True)
+    assert (condition.quote, condition.scope_text) == (text, text)
+    assert (condition.evidence_id, condition.stage_key, condition.test_key) == ("evidence-1", "원액", "시험")
+    assert condition.children == ()
+    assert condition.method_key == ("요막강내접종" if text.startswith("요막강") else None)
+
+
+@pytest.mark.parametrize("text", [
+    "배양시간은 1시간 30분이어야 한다.",
+    "1시간30분",
+    "배양시간은 1일 2시간 30분이어야 한다.",
+    "농도는 1 x 10^3 이상이어야 한다.",
+    "1x10^3 이상",
+    "1 × 10³ 이상",
+    "1e3 이상",
+    "1E-3 이상",
+    "농도는 10^3 이상이어야 한다.",
+    "농도는 1:2 이상이어야 한다.",
+    "최소 10개로 시험하고 배양시간은 1시간 30분이어야 한다.",
+])
+def test_partial_numeric_expressions_never_become_independent_mandates(text):
+    # Break caught: finditer accepts pieces of one quantity as complete independent criteria.
+    result = parse_permit_conditions(chunk(text))
+    assert len(result) == 1
+    condition = result[0]
+    assert (condition.kind, condition.metric_key, condition.mandatory) == ("unparsed", "unparsed", True)
+    assert (condition.value, condition.lower, condition.upper, condition.children) == (None, None, None, ())
+    assert (condition.quote, condition.scope_text) == (text, text)
+    assert (condition.evidence_id, condition.stage_key, condition.test_key) == ("evidence-1", "원액", "시험")

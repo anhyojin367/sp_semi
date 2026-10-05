@@ -114,6 +114,27 @@ def _metric(values, sentence, start):
     return "measurement"
 
 
+def _complete_numeric_matches(sentence):
+    """Reject fragments of an expression the supported atom grammar cannot own.
+
+    A range/tolerance is one match. Adjacent quantities or quantities connected
+    only by numeric syntax are not independent requirements. Likewise, touching
+    unit/scientific/operator characters means the match ended inside a token.
+    Natural-language clauses can still separate the egg procedure's quantities.
+    """
+    matches = tuple(_ATOM.finditer(sentence))
+    boundary = r"[0-9A-Za-z_×*/^±~⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]"
+    for match in matches:
+        if ((match.start() and re.fullmatch(boundary, sentence[match.start() - 1]))
+                or (match.end() < len(sentence) and re.fullmatch(boundary, sentence[match.end()]))):
+            return None
+    for previous, current in zip(matches, matches[1:]):
+        gap = sentence[previous.end():current.start()]
+        if re.fullmatch(r"[\s0-9A-Za-z_.,:+\-×*/^±~⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]*", gap):
+            return None
+    return matches
+
+
 def parse_permit_conditions(chunk: PermitChunk) -> tuple[PermitCondition, ...]:
     """Parse explicitly supported predicates and retain every unknown mandate.
 
@@ -154,13 +175,17 @@ def parse_permit_conditions(chunk: PermitChunk) -> tuple[PermitCondition, ...]:
 
         # OR semantics are deliberately outside this initial IR parser. Never
         # promote alternatives to individually mandatory atomic requirements.
-        if re.search(r"또는|하거나", sentence):
-            if _NORMATIVE.search(sentence):
-                append({}, "unparsed")
-                result.extend(atoms)
+        if re.search(r"또는|혹은|거나|내지", sentence):
+            append({}, "unparsed")
+            result.extend(atoms)
+            continue
+        numeric_matches = _complete_numeric_matches(sentence)
+        if numeric_matches is None:
+            append({}, "unparsed")
+            result.extend(atoms)
             continue
         candidates = []
-        for match in _ATOM.finditer(sentence):
+        for match in numeric_matches:
             values = _numeric(match)
             if values is not None:
                 candidates.append((match.start(), values, _metric(values, sentence, match.start())))
