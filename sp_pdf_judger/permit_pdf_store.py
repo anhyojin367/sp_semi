@@ -3,13 +3,14 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Iterable
 
 from .permit_catalog import PermitPolicy
+from .permit_models import PermitChunk
 from .permit_ocr import PermitPageText, extract_permit_page_texts
-from .permit_source_ownership import PermitSourceDocument, PermitSourceSpan, make_span, node_id
+from .permit_source_ownership import PermitSourceDocument, make_span, node_id
 from .schemas import ExtractedRecord
 from .utils import clean_text
 from .extraction_runtime import file_sha256
@@ -120,28 +121,6 @@ def _stage_match_score(record_stage: str, chunk_stage: str) -> float:
     if not overlap:
         return 0.0
     return float(len(overlap) * 5)
-
-
-@dataclass(frozen=True)
-class PermitChunk:
-    source_file: str
-    page_number: int
-    section_number: str
-    title: str
-    text: str
-    page_start: int | None = None
-    page_end: int | None = None
-    section_path_titles: tuple[str, ...] = ()
-    normalized_test_name: str = ""
-    normalized_stage_path: str = ""
-    # Additive provenance: .text retains legacy descendant-expanded retrieval.
-    owned_spans: tuple[PermitSourceSpan, ...] = ()
-    evidence_id: str = ""
-    parent_evidence_id: str = ""
-
-    @property
-    def owned_text(self) -> str:
-        return clean_text("\n".join(span.text for span in self.owned_spans))
 
 
 class PermitPdfStore:

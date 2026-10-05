@@ -176,3 +176,56 @@ def test_reordered_sibling_nodes_are_not_a_complete_ordered_inventory():
     s = source([(1, "1. 원액\n1.1. 시험 A\n조건 A\n1.2. 시험 B\n조건 B")])
     s.chunks[1], s.chunks[2] = s.chunks[2], s.chunks[1]
     assert inventory(s)["errors"]
+
+
+def test_hashed_identity_ignores_rename_but_binds_hash_pages_and_order():
+    # Break caught: mutable filename invalidates immutable evidence, or content is omitted.
+    from sp_pdf_judger.permit_source_ownership import PermitSourceDocument
+    original = PermitSourceDocument("a.pdf", tuple(PAGES), "a" * 64)
+    assert original.evidence_id == replace(original, source_file="b.pdf").evidence_id
+    for values in ({"pdf_sha256": "b" * 64}, {"pages": tuple(reversed(PAGES))},
+                   {"pages": ((1, "changed"),)}, {"pdf_sha256": ""}):
+        assert original.evidence_id != replace(original, **values).evidence_id
+    legacy = replace(original, pdf_sha256="")
+    assert legacy.evidence_id != replace(legacy, source_file="b.pdf").evidence_id
+    stores = [PermitPdfStore([], policy=POLICY) for _ in range(2)]
+    chunks = [s._parse_page_texts(PAGES, name, pdf_sha256="a" * 64)
+              for s, name in zip(stores, ("a.pdf", "b.pdf"))]
+    assert [c.evidence_id for c in chunks[0]] == [c.evidence_id for c in chunks[1]]
+    assert [c.parent_evidence_id for c in chunks[0]] == [c.parent_evidence_id for c in chunks[1]]
+
+
+def test_snapshot_validation_accepts_hashed_graph_without_pdf_io(monkeypatch):
+    # Break caught: restored snapshots require an available PDF or perform live path reads.
+    from pathlib import Path
+    from sp_pdf_judger.permit_source_ownership import validate_permit_ownership_snapshot
+    s = PermitPdfStore([], policy=POLICY)
+    chunks = s._parse_page_texts(PAGES, "missing.pdf", pdf_sha256="a" * 64)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Snapshot validation must not access a PDF")
+    monkeypatch.setattr(Path, "read_bytes", forbidden)
+    monkeypatch.setattr(Path, "is_file", forbidden)
+    assert validate_permit_ownership_snapshot(tuple(s.source_documents), tuple(chunks)) == ()
+
+
+@pytest.mark.parametrize("change", ["duplicate_doc", "duplicate_chunk", "duplicate_span", "parent",
+    "range", "quote", "span_id", "node_id", "chunk_order", "span_order", "coverage", "page_order"])
+def test_snapshot_validation_retains_all_provenance_guards(change):
+    # Break caught: extracting the pure validator weakens any original ownership guard.
+    from sp_pdf_judger.permit_source_ownership import validate_permit_ownership_snapshot
+    s = source()
+    documents, chunks = list(s.source_documents), list(s.chunks)
+    c = chunks[3]
+    if change == "duplicate_doc": documents.append(documents[0])
+    elif change == "duplicate_chunk": chunks.append(c)
+    elif change == "duplicate_span": chunks[3] = replace(c, owned_spans=c.owned_spans + c.owned_spans)
+    elif change == "parent": chunks[3] = replace(c, parent_evidence_id="missing")
+    elif change in {"range", "quote", "span_id"}:
+        values = {"range": {"char_end": 99999}, "quote": {"text": "tampered"}, "span_id": {"evidence_id": "bad"}}[change]
+        chunks[3] = replace(c, owned_spans=(replace(c.owned_spans[0], **values), *c.owned_spans[1:]))
+    elif change == "node_id": chunks[3] = replace(c, evidence_id="bad")
+    elif change == "chunk_order": chunks[2], chunks[3] = chunks[3], chunks[2]
+    elif change == "span_order": chunks[3] = replace(c, owned_spans=tuple(reversed(c.owned_spans)))
+    elif change == "coverage": chunks.pop()
+    elif change == "page_order": documents[0] = replace(documents[0], pages=tuple(reversed(documents[0].pages)))
+    assert validate_permit_ownership_snapshot(tuple(documents), tuple(chunks))

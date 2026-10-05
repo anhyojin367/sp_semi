@@ -30,7 +30,7 @@ def test_invalid_md_fails_before_paid_client_creation(tmp_path, monkeypatch, inv
     require_font()
     text = RULES.read_text(encoding="utf-8")
     if invalid == "wrong-document":
-        text = text.replace("10bb521b18696dbdf48149ff4aaa34c837200db984f54f605dac45f5ad33177b", "f" * 64)
+        text = text.replace("bb75de604a47cca29298efffc1def2abdde3ca27501f29de9cbb8a14a735f078", "f" * 64)
     else:
         text = text.replace("      purpose: procedure\n", "")
     path = tmp_path / "invalid.md"

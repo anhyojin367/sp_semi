@@ -6,19 +6,19 @@ applicability:
   product: 합성시험제품
   review_note: 고정 합성 허가의 전체 안내·원액 단계·두 시험과 세 조건의 해석을 시험 목적으로 검토했다. 실제 제품 승인용이 아니다.
   input_layout: explicit_page_block_v1
-  reviewed_document_id: 10bb521b18696dbdf48149ff4aaa34c837200db984f54f605dac45f5ad33177b
+  reviewed_document_id: bb75de604a47cca29298efffc1def2abdde3ca27501f29de9cbb8a14a735f078
   reviewed_node_ids:
-    - 1ad3df0475f28e90cba514e96d072976d44aec9d31bb580d6b61bbe634170378
-    - 28e5848b2fdd2f6e449186fbe2fb1bb490da0454a59e7257ce060a1840534894
-    - 0ff1d7a7b910e7918820e1faed310dc38d7d0df609c53d17e200a82f9e14167e
-    - 2e9033d785f814959ba4a6a392a9a0607e7df8293e8ec1075dc48559acad37a0
-    - ec01e7db60187e70a7a11596ef0ff2ddc80d4d1613abda6296db97a5ccdbe28d
+    - b73598801208eb1fc5badd2c5ed18cc37cf7d7f46364be7c99a27e97ed644832
+    - 94bb0f505eb8177083fd786a8223c491d66fc2ec1116b4dc231540b06e9276dd
+    - c09f545c9c9f7e7bc01c8293405ed2512fa51febd9dd52ae9d72a7be487e167a
+    - 1e2e22a9bc79a08f86b0387c40bc9f8b78a40b36f1cf61255a2cf0f5960a8602
+    - c64781fdc81afeea8fee938302a9b67e3ef338cd0804d94e5905dca3f077b4ff
   reviewed_condition_ids:
-    - 9303ab4ce0254ee64a5c17498a88bda2a5974710b434b8b29d3b727b62d99b30
-    - 1d5abbb50a3f83f3f900f70a8b1a43ceb8788a013e20d4d66ec7902fe7d9151a
-    - e132d08d4103a2c9a772c9581e691eb194dabdd3fd46ff5e061c372fbd69d5ee
+    - 3a463a3959e8b437258a85257d45389a438f83f4a09c6bbcb68af560b7adef1f
+    - 28225933d9fe6fecae3d7ab505ffc8eb4868992fd129f53abf25487f3fc0424e
+    - 3181af3cde2b9fa4b528ce02047bb63b28c4dadf60ee245ededed920582816ac
   stages:
-    - source_node_id: 0ff1d7a7b910e7918820e1faed310dc38d7d0df609c53d17e200a82f9e14167e
+    - source_node_id: c09f545c9c9f7e7bc01c8293405ed2512fa51febd9dd52ae9d72a7be487e167a
       sp_stage: 원액
   fields:
     - {name: 용기규격, unit: mL}
@@ -26,29 +26,29 @@ applicability:
     - {name: 농도, unit: mg/mL}
   requirements:
     # 무균시험: 원액의 수행 조건 + 자기 시험차수 조건을 모두 적용
-    - source_node_id: 2e9033d785f814959ba4a6a392a9a0607e7df8293e8ec1075dc48559acad37a0
-      stage_node_id: 0ff1d7a7b910e7918820e1faed310dc38d7d0df609c53d17e200a82f9e14167e
+    - source_node_id: 1e2e22a9bc79a08f86b0387c40bc9f8b78a40b36f1cf61255a2cf0f5960a8602
+      stage_node_id: c09f545c9c9f7e7bc01c8293405ed2512fa51febd9dd52ae9d72a7be487e167a
       sp_stage: 원액
       combine: all
     # 함량시험: 농도 조건은 희석 절차의 조건이지 시험 면제가 아님
-    - source_node_id: ec01e7db60187e70a7a11596ef0ff2ddc80d4d1613abda6296db97a5ccdbe28d
-      stage_node_id: 0ff1d7a7b910e7918820e1faed310dc38d7d0df609c53d17e200a82f9e14167e
+    - source_node_id: c64781fdc81afeea8fee938302a9b67e3ef338cd0804d94e5905dca3f077b4ff
+      stage_node_id: c09f545c9c9f7e7bc01c8293405ed2512fa51febd9dd52ae9d72a7be487e167a
       sp_stage: 원액
       combine: all
   conditions:
-    - source_span_id: 9303ab4ce0254ee64a5c17498a88bda2a5974710b434b8b29d3b727b62d99b30
+    - source_span_id: 3a463a3959e8b437258a85257d45389a438f83f4a09c6bbcb68af560b7adef1f
       purpose: test_applicability
       field: 용기규격
       operator: eq
       value: "100"
       unit: mL
-    - source_span_id: 1d5abbb50a3f83f3f900f70a8b1a43ceb8788a013e20d4d66ec7902fe7d9151a
+    - source_span_id: 28225933d9fe6fecae3d7ab505ffc8eb4868992fd129f53abf25487f3fc0424e
       purpose: test_applicability
       field: 시험차수
       operator: gte
       value: "2"
       unit: ""
-    - source_span_id: e132d08d4103a2c9a772c9581e691eb194dabdd3fd46ff5e061c372fbd69d5ee
+    - source_span_id: 3181af3cde2b9fa4b528ce02047bb63b28c4dadf60ee245ededed920582816ac
       purpose: procedure
       field: 농도
       operator: gte

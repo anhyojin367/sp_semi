@@ -17,6 +17,19 @@ SKY_POLICY = PermitPolicy(
 )
 
 
+def test_moved_chunk_preserves_legacy_constructor_defaults_and_search_type():
+    # Break caught: moving the dataclass drops positional defaults or splits its identity.
+    from sp_pdf_judger.permit_models import PermitChunk as StableChunk
+    assert StableChunk is PermitChunk
+    legacy = StableChunk("permit.pdf", 2, "1", "시험", "내용")
+    assert (legacy.page_start, legacy.page_end, legacy.section_path_titles,
+            legacy.normalized_test_name, legacy.normalized_stage_path,
+            legacy.owned_spans, legacy.evidence_id, legacy.parent_evidence_id,
+            legacy.owned_text) == (None, None, (), "", "", (), "", "", "")
+    store = PermitPdfStore.from_page_texts([(1, "1. 시험\n내용")])
+    assert all(isinstance(c, StableChunk) for c in store.chunks)
+
+
 def _component_b_record() -> ExtractedRecord:
     return ExtractedRecord(
         record_type="test",
