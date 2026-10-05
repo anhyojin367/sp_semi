@@ -67,9 +67,20 @@ def _is_date_entry(number):
     return True
 
 
-def validate_permit_ownership_snapshot(documents, chunks) -> tuple[str, ...]:
-    """Validate immutable source ownership without accessing any PDF path."""
+def validate_permit_ownership_snapshot(
+    documents,
+    chunks,
+    *,
+    allow_empty_page_numbers=frozenset(),
+) -> tuple[str, ...]:
+    """Validate immutable source ownership without accessing any PDF path.
+
+    An index may retain explicitly unreadable physical pages as empty source
+    slots.  Direct callers remain strict; the index must identify each allowed
+    page separately before opting into this narrow exception.
+    """
     documents, chunks = tuple(documents), tuple(chunks)
+    allow_empty_page_numbers = frozenset(allow_empty_page_numbers)
     errors = []
     if len(documents) != 1:
         errors.append("단일 허가 원문이 필요합니다. 복수 파일의 개정 관계는 아직 지원하지 않습니다.")
@@ -82,7 +93,7 @@ def validate_permit_ownership_snapshot(documents, chunks) -> tuple[str, ...]:
         if not numbers or numbers != list(range(numbers[0], numbers[-1] + 1)):
             errors.append("원문 페이지가 비어 있거나 중복·역순·누락되어 있습니다.")
         for number, text in doc.pages:
-            if not text:
+            if not text and number not in allow_empty_page_numbers:
                 errors.append(f"원문 {number}쪽에 읽을 수 있는 텍스트가 없습니다.")
             pages[(doc.evidence_id, number)] = text
             coverage[(doc.evidence_id, number)] = [0] * len(text)

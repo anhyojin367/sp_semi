@@ -21,6 +21,8 @@ from .utils import clean_text
 
 
 CACHE_SCHEMA_VERSION = 1
+OCR_LANGUAGE = "kor+eng"
+OCR_RENDER_DPI = 180
 _HANGUL_RE = re.compile(r"[가-힣]")
 _MOJIBAKE_RE = re.compile(r"(?:[\uFFFD]{2,}|[ÃÂâ][^\s]{1,3})")
 
@@ -76,8 +78,8 @@ def _cache_root() -> Path:
     return temp_dir / "sp_pdf_judger_permit_ocr"
 
 
-def _cache_path(pdf_path: Path) -> Path:
-    return _cache_root() / _pdf_sha256(pdf_path) / "page_texts.json"
+def _cache_path(pdf_path: Path, pdf_sha256: str | None = None) -> Path:
+    return _cache_root() / (pdf_sha256 or _pdf_sha256(pdf_path)) / "page_texts.json"
 
 
 def _native_page_texts(pdf_path: Path) -> list[str]:
@@ -142,7 +144,10 @@ def _render_corrupt_pages(pdf_path: Path, page_numbers: list[int], image_dir: Pa
     with fitz.open(pdf_path) as document:
         for page_number in page_numbers:
             page = document.load_page(page_number - 1)
-            pixmap = page.get_pixmap(matrix=fitz.Matrix(180 / 72, 180 / 72), alpha=False)
+            pixmap = page.get_pixmap(
+                matrix=fitz.Matrix(OCR_RENDER_DPI / 72, OCR_RENDER_DPI / 72),
+                alpha=False,
+            )
             pixmap.save(image_dir / f"page-{page_number}.png")
 
 
@@ -204,7 +209,7 @@ def _run_tesseract_ocr(image_dir: Path) -> tuple[dict[int, str], list[str]]:
     for image_path in sorted(image_dir.glob("page-*.png"), key=_page_number_from_image):
         page_number = _page_number_from_image(image_path)
         try:
-            pages[page_number] = pytesseract.image_to_string(str(image_path), lang="kor+eng")
+            pages[page_number] = pytesseract.image_to_string(str(image_path), lang=OCR_LANGUAGE)
         except Exception as exc:
             errors.append(f"Tesseract OCR failed for page {page_number}: {exc}")
     return pages, errors
@@ -220,7 +225,11 @@ def _unreadable_errors(pages: list[PermitPageText]) -> list[str]:
 
 
 def extract_permit_page_texts(
-    pdf_path: Path, ocr_mode: str = "auto"
+    pdf_path: Path,
+    ocr_mode: str = "auto",
+    *,
+    pdf_sha256: str | None = None,
+    use_page_cache: bool = True,
 ) -> tuple[list[PermitPageText], list[str]]:
     """Recover text page-by-page without interpreting the permit's contents."""
     pdf_path = Path(pdf_path)
@@ -229,11 +238,12 @@ def extract_permit_page_texts(
     except Exception as exc:
         return [], [f"Could not read permit PDF: {exc}"]
 
-    pdf_sha256 = _pdf_sha256(pdf_path)
-    cache_path = _cache_path(pdf_path)
-    cached_pages = _read_cache(cache_path, pdf_sha256, len(native_pages))
-    if cached_pages is not None:
-        return cached_pages, _unreadable_errors(cached_pages)
+    content_hash = pdf_sha256 or _pdf_sha256(pdf_path)
+    cache_path = _cache_path(pdf_path, content_hash)
+    if use_page_cache:
+        cached_pages = _read_cache(cache_path, content_hash, len(native_pages))
+        if cached_pages is not None:
+            return cached_pages, _unreadable_errors(cached_pages)
 
     corrupt_numbers = [
         page_number
@@ -244,7 +254,12 @@ def extract_permit_page_texts(
     source_by_page: dict[int, str] = {}
     errors: list[str] = []
     if corrupt_numbers and ocr_mode not in {"none", "native", "off"}:
-        image_dir = cache_path.parent
+        temporary_ocr_dir = None
+        if use_page_cache:
+            image_dir = cache_path.parent
+        else:
+            temporary_ocr_dir = tempfile.TemporaryDirectory(prefix="sp-permit-ocr-")
+            image_dir = Path(temporary_ocr_dir.name)
         try:
             _render_corrupt_pages(pdf_path, corrupt_numbers, image_dir)
         except Exception as exc:
@@ -267,6 +282,9 @@ def extract_permit_page_texts(
                     if page_number in tesseract_pages:
                         ocr_by_page[page_number] = tesseract_pages[page_number]
                         source_by_page[page_number] = "tesseract"
+        finally:
+            if temporary_ocr_dir is not None:
+                temporary_ocr_dir.cleanup()
 
     pages: list[PermitPageText] = []
     for page_number, native in enumerate(native_pages, start=1):
@@ -276,8 +294,9 @@ def extract_permit_page_texts(
         pages.append(PermitPageText(page_number, selected, source))
 
     errors.extend(_unreadable_errors(pages))
-    try:
-        _write_cache(cache_path, pdf_sha256, pages)
-    except OSError as exc:
-        errors.append(f"Could not write permit OCR cache: {exc}")
+    if use_page_cache:
+        try:
+            _write_cache(cache_path, content_hash, pages)
+        except OSError as exc:
+            errors.append(f"Could not write permit OCR cache: {exc}")
     return pages, errors

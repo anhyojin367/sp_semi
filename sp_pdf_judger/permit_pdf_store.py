@@ -5,9 +5,15 @@ import re
 import unicodedata
 from dataclasses import replace
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Mapping
 
 from .permit_catalog import PermitPolicy
+from .permit_conditions import parse_permit_conditions
+from .permit_index import (
+    PermitIndexSnapshot,
+    build_permit_search_index,
+    load_or_build_permit_index,
+)
 from .permit_models import PermitChunk
 from .permit_ocr import PermitPageText, extract_permit_page_texts
 from .permit_source_ownership import PermitSourceDocument, make_span, node_id
@@ -131,14 +137,25 @@ class PermitPdfStore:
         permit_pdf_paths: list[Path] | None = None,
         policy: PermitPolicy | None = None,
         page_text_extractor: Callable[..., tuple[list[PermitPageText], list[str]]] = extract_permit_page_texts,
+        *,
+        pdf_sha256_by_path: Mapping[Path, str] | None = None,
+        permit_index_loader=load_or_build_permit_index,
     ) -> None:
         self.permit_pdf_paths = permit_pdf_paths or []
         self.policy = policy
         self.page_text_extractor = page_text_extractor
+        self.pdf_sha256_by_path = {
+            Path(path).resolve(): digest.casefold()
+            for path, digest in (pdf_sha256_by_path or {}).items()
+        }
+        self.permit_index_loader = permit_index_loader
         self.chunks: list[PermitChunk] = []
         self.extraction_errors: list[str] = []
         self.search_aliases: dict[str, set[str]] = {}
         self.source_documents: list[PermitSourceDocument] = []
+        self.conditions = []
+        self.raw_search_index = []
+        self.index_diagnostics: list[dict[str, object]] = []
         for path in self.permit_pdf_paths:
             if path.exists() and path.suffix.lower() == ".pdf":
                 self.chunks.extend(self._load_pdf(path))
@@ -160,6 +177,96 @@ class PermitPdfStore:
         return bool(self.chunks)
 
     def _load_pdf(self, pdf_path: Path) -> list[PermitChunk]:
+        pdf_sha256 = self.pdf_sha256_by_path.get(pdf_path.resolve())
+        # Legacy/direct callers have no resolver-authorized digest. Keep their
+        # behavior and temporary OCR cache unchanged until the pipeline passes
+        # the validated content hash explicitly.
+        if not pdf_sha256:
+            return self._load_pdf_legacy(pdf_path)
+
+        def build_snapshot() -> PermitIndexSnapshot:
+            pages, errors = self.page_text_extractor(
+                pdf_path,
+                ocr_mode=self.policy.ocr_mode if self.policy is not None else "auto",
+                pdf_sha256=pdf_sha256,
+                use_page_cache=False,
+            )
+            parser = PermitPdfStore([], policy=self.policy)
+            chunks = tuple(
+                parser._parse_page_texts(
+                    pages,
+                    pdf_path.name,
+                    pdf_sha256=pdf_sha256,
+                )
+            )
+            conditions = tuple(
+                condition
+                for chunk in chunks
+                for condition in parse_permit_conditions(chunk)
+            )
+            page_errors = tuple(
+                (page.page_number, "unreadable_page")
+                for page in pages
+                if page.source == "unreadable"
+            )
+            unreadable_messages = {
+                f"Permit OCR page {number} is unreadable" for number, _ in page_errors
+            }
+            extraction_errors = (
+                ("permit_extraction_warning",)
+                if any(error not in unreadable_messages for error in errors)
+                else ()
+            )
+            diagnostics = (
+                ("page_count", len(pages)),
+                ("chunk_count", len(chunks)),
+                ("condition_count", len(conditions)),
+            )
+            return PermitIndexSnapshot(
+                pages=tuple(pages),
+                chunks=chunks,
+                source_documents=tuple(parser.source_documents),
+                conditions=conditions,
+                extraction_errors=extraction_errors,
+                page_errors=page_errors,
+                search_index=build_permit_search_index(chunks),
+                build_diagnostics=diagnostics,
+            )
+
+        loaded = self.permit_index_loader(
+            pdf_path=pdf_path,
+            pdf_sha256=pdf_sha256,
+            policy=self.policy,
+            builder=build_snapshot,
+        )
+        self.index_diagnostics.append(
+            {
+                "source_file": pdf_path.name,
+                "cache_hit": loaded.cache_hit,
+                "key": loaded.key,
+                "schema_version": loaded.schema_version,
+                "elapsed_ms": loaded.elapsed_ms,
+                "ocr_page_count": loaded.ocr_page_count,
+                "failure_code": loaded.failure_code,
+            }
+        )
+        snapshot = loaded.snapshot
+        if snapshot is None:
+            code = loaded.failure_code or "unavailable"
+            self.extraction_errors.append(f"Permit index {code} for {pdf_path.name}")
+            return []
+        self.source_documents.extend(snapshot.source_documents)
+        self.conditions.extend(snapshot.conditions)
+        self.raw_search_index.extend(snapshot.search_index)
+        self.extraction_errors.extend(snapshot.extraction_errors)
+        self.extraction_errors.extend(
+            f"Permit OCR page {page_number} is unreadable"
+            for page_number, code in snapshot.page_errors
+            if code == "unreadable_page"
+        )
+        return list(snapshot.chunks)
+
+    def _load_pdf_legacy(self, pdf_path: Path) -> list[PermitChunk]:
         try:
             pages, errors = self.page_text_extractor(
                 pdf_path,

@@ -89,6 +89,55 @@ def test_valid_pdf_sha_cache_skips_ocr_on_second_extraction(
     assert len(calls) == 1
 
 
+def test_precomputed_sha_avoids_rehash_and_can_disable_legacy_page_cache(
+    tmp_path: Path, monkeypatch
+) -> None:
+    pdf_path = tmp_path / "permit.pdf"
+    _blank_pdf(pdf_path)
+    digest = permit_ocr._pdf_sha256(pdf_path)
+    monkeypatch.setattr(permit_ocr, "_native_page_texts", lambda _path: ["정상 허가서 본문"])
+    monkeypatch.setattr(
+        permit_ocr,
+        "_pdf_sha256",
+        lambda _path: (_ for _ in ()).throw(AssertionError("precomputed hash was ignored")),
+    )
+    monkeypatch.setattr(
+        permit_ocr,
+        "_read_cache",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("legacy cache was read")),
+    )
+    monkeypatch.setattr(
+        permit_ocr,
+        "_write_cache",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("legacy cache was written")),
+    )
+
+    pages, errors = extract_permit_page_texts(
+        pdf_path,
+        pdf_sha256=digest,
+        use_page_cache=False,
+    )
+
+    assert errors == []
+    assert pages == [permit_ocr.PermitPageText(1, "정상 허가서 본문", "native")]
+
+
+def test_tesseract_uses_korean_and_english_language(monkeypatch, tmp_path: Path) -> None:
+    image = tmp_path / "page-1.png"
+    image.write_bytes(b"not decoded by the fake")
+    calls: list[tuple[str, str]] = []
+    fake = SimpleNamespace(
+        image_to_string=lambda path, lang: calls.append((path, lang)) or "한글 English",
+    )
+    monkeypatch.setattr(permit_ocr, "pytesseract", fake)
+    monkeypatch.setattr(permit_ocr, "_tesseract_is_available", lambda: True)
+
+    pages, errors = permit_ocr._run_tesseract_ocr(tmp_path)
+
+    assert errors == [] and pages == {1: "한글 English"}
+    assert calls == [(str(image), "kor+eng")]
+
+
 def test_malformed_cache_is_ignored_and_rebuilt(
     tmp_path: Path, monkeypatch
 ) -> None:
