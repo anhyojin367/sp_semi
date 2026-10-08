@@ -1,6 +1,6 @@
 """Product-scoped permit catalog and authoritative policy resolution."""
 from __future__ import annotations
-import hashlib, json
+import hashlib, json, re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -26,6 +26,74 @@ class ResolvedPermit:
 def _normalize(value: str) -> str:
     return "".join(ch for ch in value.casefold() if ch.isalnum())
 
+
+_SKY_COVIONE_COMPANIES = frozenset(
+    _normalize(alias)
+    for alias in ("SK바이오사이언스", "에스케이바이오사이언스", "SK bioscience")
+)
+_SKY_COVIONE_PRODUCTS = frozenset(
+    _normalize(alias)
+    for alias in ("스카이코비원멀티주", "스카이코비원", "SKYCovione")
+)
+
+
+def _is_sky_covione_target(company: str | None, product: str | None) -> bool:
+    if company is None or product is None:
+        return False
+    return (
+        _normalize(company) in _SKY_COVIONE_COMPANIES
+        and _normalize(product) in _SKY_COVIONE_PRODUCTS
+    )
+
+
+def _safe_sky_covione_policy(*, policy_id: str) -> PermitPolicy:
+    """Keep the exact target fail-closed when catalog metadata is unavailable."""
+    return PermitPolicy(
+        policy_id=policy_id,
+        authoritative=True,
+        ignore_section_numbers=True,
+        require_llm=True,
+        ocr_mode="auto",
+        evaluation_mode="deterministic_first",
+    )
+
+
+def _validate_matching_catalog_entry(
+    entry: dict[str, Any],
+    *,
+    company: str | None,
+    product: str | None,
+) -> dict[str, Any]:
+    string_fields = ("policy_id", "path", "sha256", "ocr_mode")
+    boolean_fields = (
+        "authoritative",
+        "ignore_section_numbers",
+        "require_llm",
+    )
+    if any(
+        not isinstance(entry.get(field), str) or not entry[field].strip()
+        for field in string_fields
+    ):
+        raise ValueError("invalid catalog entry")
+    if any(type(entry.get(field)) is not bool for field in boolean_fields):
+        raise ValueError("invalid catalog entry")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", entry["sha256"]):
+        raise ValueError("invalid catalog entry")
+    evaluation_mode = entry.get("evaluation_mode", "legacy")
+    if (
+        not isinstance(evaluation_mode, str)
+        or evaluation_mode not in {"legacy", "deterministic_first"}
+    ):
+        raise ValueError("invalid catalog entry")
+    if _is_sky_covione_target(company, product) and (
+        evaluation_mode != "deterministic_first"
+        or not entry["authoritative"]
+        or not entry["ignore_section_numbers"]
+        or not entry["require_llm"]
+    ):
+        raise ValueError("invalid target catalog entry")
+    return entry
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -44,15 +112,27 @@ def _matching_catalog_entry(
     if not catalog_path.is_file() or company is None or product is None:
         return None
     catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("permits"), list):
+        raise ValueError("invalid catalog")
     company_key, product_key = _normalize(company), _normalize(product)
-    for candidate in catalog.get("permits", []):
+    for candidate in catalog["permits"]:
+        if not isinstance(candidate, dict):
+            continue
+        companies = candidate.get("companies")
+        products = candidate.get("products")
+        if not isinstance(companies, list) or not isinstance(products, list):
+            continue
         if (
             company_key
-            in {_normalize(str(alias)) for alias in candidate.get("companies", [])}
+            in {_normalize(alias) for alias in companies if isinstance(alias, str)}
             and product_key
-            in {_normalize(str(alias)) for alias in candidate.get("products", [])}
+            in {_normalize(alias) for alias in products if isinstance(alias, str)}
         ):
-            return candidate
+            return _validate_matching_catalog_entry(
+                candidate,
+                company=company,
+                product=product,
+            )
     return None
 
 
@@ -90,8 +170,8 @@ def resolve_permits(explicit_paths: Iterable[Path], company: str | None, product
     policy: PermitPolicy | None = None
     try:
         entry = _matching_catalog_entry(root, company, product)
-    except (OSError, json.JSONDecodeError, AttributeError) as exc:
-        errors.append(f"catalog error: {exc}")
+    except (OSError, UnicodeError, json.JSONDecodeError, AttributeError, TypeError, KeyError, ValueError) as exc:
+        errors.append(f"catalog error: {type(exc).__name__}")
     resolved = list(explicit)
     catalog_valid: bool | None = None
     catalog_hash: str | None = None
@@ -125,6 +205,13 @@ def resolve_permits(explicit_paths: Iterable[Path], company: str | None, product
                         resolved.append(catalog_file)
         if not catalog_valid:
             resolved = [path for path in resolved if path != catalog_file]
+    elif _is_sky_covione_target(company, product):
+        policy = _safe_sky_covione_policy(
+            policy_id="sk_bioscience_sky_covione_multidose"
+        )
+        catalog_valid = False
+        if not errors:
+            errors.append("catalog target unavailable")
     valid_paths: list[Path] = []
     content_hashes: list[tuple[Path, str]] = []
     for path in resolved:
@@ -161,8 +248,11 @@ def resolve_submission_permits(explicit_paths: Iterable[Path], company: str | No
     target_entry: dict[str, Any] | None = None
     try:
         target_entry = _matching_catalog_entry(root, company, product)
-    except (OSError, json.JSONDecodeError, AttributeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError, AttributeError, TypeError, KeyError, ValueError) as exc:
         catalog_errors.append(f"catalog error: {type(exc).__name__}")
+    target_fallback = target_entry is None and _is_sky_covione_target(
+        company, product
+    )
     content_hashes: list[tuple[Path, str]] = []
     for path in paths:
         if not path.is_file():
@@ -173,37 +263,42 @@ def resolve_submission_permits(explicit_paths: Iterable[Path], company: str | No
         except OSError:
             path_errors.append(f"linked permit unreadable: {path.name}")
     valid = tuple(path for path, _ in content_hashes)
-    policy = PermitPolicy(
-        policy_id="submission-linked",
-        authoritative=True,
-        ignore_section_numbers=bool(
-            target_entry.get("ignore_section_numbers", True)
-            if target_entry is not None
-            else True
-        ),
-        require_llm=bool(
-            target_entry.get("require_llm", True)
-            if target_entry is not None
-            else True
-        ),
-        ocr_mode=str(
-            target_entry.get("ocr_mode", "auto")
-            if target_entry is not None
-            else "auto"
-        ),
-        evaluation_mode=str(
-            target_entry.get("evaluation_mode", "legacy")
-            if target_entry is not None
-            else "legacy"
-        ),
+    policy = (
+        _safe_sky_covione_policy(policy_id="submission-linked")
+        if target_fallback
+        else PermitPolicy(
+            policy_id="submission-linked",
+            authoritative=True,
+            ignore_section_numbers=bool(
+                target_entry.get("ignore_section_numbers", True)
+                if target_entry is not None
+                else True
+            ),
+            require_llm=bool(
+                target_entry.get("require_llm", True)
+                if target_entry is not None
+                else True
+            ),
+            ocr_mode=str(
+                target_entry.get("ocr_mode", "auto")
+                if target_entry is not None
+                else "auto"
+            ),
+            evaluation_mode=str(
+                target_entry.get("evaluation_mode", "legacy")
+                if target_entry is not None
+                else "legacy"
+            ),
+        )
     )
     entry = {"policy_id": policy.policy_id, "company": company, "product": product}
     hashes_by_path = dict(content_hashes)
+    effective_catalog_valid = False if path_errors or target_fallback else None
     fingerprint = _fingerprint(
         entry,
         paths,
         tuple(hashes_by_path.get(path, "missing") for path in paths),
-        None,
+        effective_catalog_valid,
         None,
     )
     return ResolvedPermit(
@@ -211,6 +306,6 @@ def resolve_submission_permits(explicit_paths: Iterable[Path], company: str | No
         paths=valid,
         fingerprint=fingerprint,
         errors=tuple([*catalog_errors, *path_errors]),
-        catalog_valid=False if path_errors else None,
+        catalog_valid=effective_catalog_valid,
         content_hashes=tuple(content_hashes),
     )

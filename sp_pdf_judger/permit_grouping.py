@@ -502,7 +502,8 @@ def _candidate_identity(
         tables=[],
         controls=[],
     )
-    candidates = permit_store.search(identity_record, top_k=12)
+    candidate_limit = max(12, len(getattr(permit_store, "chunks", ()) or ()))
+    candidates = permit_store.search(identity_record, top_k=candidate_limit)
     identities = {
         _nfkc(getattr(candidate, "evidence_id", "")).strip()
         for candidate in candidates

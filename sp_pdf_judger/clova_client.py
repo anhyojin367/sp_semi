@@ -20,8 +20,8 @@ except Exception:  # pragma: no cover - optional until runtime dependencies are 
 ResponseModelT = TypeVar("ResponseModelT", bound=BaseModel)
 
 
-def _completion_with_backoff(client, request):
-    return completion_with_backoff(client, request)
+def _completion_with_backoff(client, request, *, max_attempts: int | None = None):
+    return completion_with_backoff(client, request, max_attempts=max_attempts)
 
 
 def create_clova_client(api_key: str, base_url: str) -> Any | None:

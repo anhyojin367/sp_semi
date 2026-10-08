@@ -206,3 +206,47 @@ def test_group_client_exception_returns_none_after_one_attempt(monkeypatch):
     assert len(calls) == client.call_count == 1
     assert client.success_count == 0
     assert "RuntimeError" in client.last_error and "synthetic 429" not in client.last_error
+
+
+def test_group_client_propagates_provider_service_failure(monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+
+    from sp_pdf_judger.clova_transport import ClovaServiceError
+    from sp_pdf_judger.llm import ClovaJudgeClient
+
+    def fail(**_kwargs):
+        raise ClovaServiceError("rate_limit", 429, "42901")
+
+    monkeypatch.setattr("sp_pdf_judger.llm.request_structured_response", fail)
+    client = SimpleNamespace(
+        enabled=True,
+        client=object(),
+        model="test",
+        max_completion_tokens=1024,
+        call_count=0,
+        success_count=0,
+        last_error="",
+        permit_audit=[],
+    )
+
+    with pytest.raises(ClovaServiceError) as failed:
+        ClovaJudgeClient.explain_permit_group_once(
+            client,
+            group=SimpleNamespace(
+                group_id="g",
+                stage_key="s",
+                test_key="t",
+                batch="b",
+                facts=(),
+            ),
+            candidates=(),
+            conditions=(),
+            executions=(),
+        )
+
+    assert failed.value.kind == "rate_limit"
+    assert failed.value.provider_code == "42901"
+    assert client.call_count == 1
+    assert client.success_count == 0

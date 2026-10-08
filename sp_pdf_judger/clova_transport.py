@@ -165,11 +165,14 @@ def _gate_for(client, model):
                                       "interval": 2.0, "cooldown": 0.0})
 
 
-def completion_with_backoff(client, request):
+def completion_with_backoff(client, request, *, max_attempts: int | None = None):
+    attempt_limit = MAX_ATTEMPTS if max_attempts is None else min(MAX_ATTEMPTS, max_attempts)
+    if attempt_limit < 1:
+        raise ValueError("max_attempts must be at least 1")
     gate = _gate_for(client, request.get("model", ""))
     deadline = time.monotonic() + RETRY_BUDGET_SECONDS
     last_error = ClovaServiceError("rate_limit")
-    for attempt in range(MAX_ATTEMPTS):
+    for attempt in range(attempt_limit):
         # Serialize provider traffic for this identity, not just start times.
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not gate["lock"].acquire(timeout=max(0, remaining)):
@@ -182,9 +185,9 @@ def completion_with_backoff(client, request):
             while time.monotonic() < end:
                 remaining_wait = end - time.monotonic()
                 if wait > 2:
-                    _progress(f"CLOVA 호출 간격 조절 · 재요청까지 {math.ceil(remaining_wait)}초 · 시도 {attempt + 1}/{MAX_ATTEMPTS}")
+                    _progress(f"CLOVA 호출 간격 조절 · 재요청까지 {math.ceil(remaining_wait)}초 · 시도 {attempt + 1}/{attempt_limit}")
                 time.sleep(min(1, remaining_wait))
-            _progress(f"CLOVA 응답 대기 · 시도 {attempt + 1}/{MAX_ATTEMPTS}")
+            _progress(f"CLOVA 응답 대기 · 시도 {attempt + 1}/{attempt_limit}")
             gate["next"] = time.monotonic() + gate["interval"]
             kwargs = dict(request, timeout=min(REQUEST_TIMEOUT_SECONDS, max(.1, deadline - time.monotonic())))
             try:
@@ -217,10 +220,10 @@ def completion_with_backoff(client, request):
                     gate["next"] = max(gate["next"], time.monotonic() + delay)
                 safe = last_error.as_dict()
                 print(f"[CLOVA_REQUEST_ERROR] kind={safe['kind']} http={safe['status_code']} "
-                      f"code={safe['provider_code'] or '-'} attempt={attempt + 1}/{MAX_ATTEMPTS}", flush=True)
-                if not retryable or attempt + 1 >= MAX_ATTEMPTS or gate["next"] >= deadline:
+                      f"code={safe['provider_code'] or '-'} attempt={attempt + 1}/{attempt_limit}", flush=True)
+                if not retryable or attempt + 1 >= attempt_limit or gate["next"] >= deadline:
                     raise last_error from exc
-                _progress(f"CLOVA {last_error.kind} · {math.ceil(delay)}초 후 제한 재시도 {attempt + 2}/{MAX_ATTEMPTS}")
+                _progress(f"CLOVA {last_error.kind} · {math.ceil(delay)}초 후 제한 재시도 {attempt + 2}/{attempt_limit}")
         finally:
             gate["lock"].release()
     raise last_error

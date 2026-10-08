@@ -216,6 +216,32 @@ def test_permit_candidate_search_uses_identity_not_submitted_result_text():
     assert groups[0].record_order_idxs == (1, 2)
 
 
+def test_permit_candidate_search_preserves_more_than_twelve_matching_clauses():
+    class ThirteenCandidateStore:
+        chunks = tuple(range(13))
+
+        def search(self, _record, top_k=12):
+            return [
+                SimpleNamespace(evidence_id=f"evidence-{index:02d}")
+                for index in range(13)
+            ][:top_k]
+
+    record = _record(
+        1,
+        batch_id="LOT-A",
+        batch_evidence={
+            "source_kind": "explicit_table_column",
+            "quote": "제조번호 LOT-A",
+        },
+    )
+
+    groups, _ = build_permit_groups([record], ThirteenCandidateStore())
+
+    assert groups[0].candidate_evidence_ids == tuple(
+        f"evidence-{index:02d}" for index in range(13)
+    )
+
+
 @pytest.mark.parametrize("dimension", ["stage", "batch", "method", "candidate"])
 def test_incompatible_group_dimensions_never_join(dimension):
     first = _record(

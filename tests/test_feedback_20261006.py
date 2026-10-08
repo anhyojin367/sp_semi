@@ -219,6 +219,51 @@ def test_guarded_permit_keeps_typography_but_not_a_previous_pass_reason(corpus_v
     assert asdict(ev) == before and ev.final_status == "검수불합격"
 
 
+def test_md_guard_preserves_grouped_failure_permit_typography(corpus_view):
+    from sp_pdf_judger.policy_summary import apply_policy_test_guards
+
+    _view, _, meta = corpus_view
+    raw = next(k for k, v in _view.line_edits if "10⁶ cells/mL" in v)
+    ev = Evaluation(
+        record_type="test",
+        order_idx=24,
+        record_position=3,
+        source="permit_group_deterministic",
+        comparison_completed=True,
+        final_status="검수불합격",
+        reason=(
+            f"허가서에 '{raw}' 기준이 있으나 "
+            "시험결과 10 6 cells/mL가 충족하지 않아 검수불합격입니다."
+        ),
+    )
+    finding = SimpleNamespace(
+        rule_id="R14",
+        details={
+            "test_guards": [
+                {
+                    "record_position": 3,
+                    "order_idx": 24,
+                    "status": "검수불합격",
+                    "reason": "유효자릿수 불일치",
+                }
+            ]
+        },
+    )
+    audit = apply_policy_test_guards([ev], [finding])
+    guarded_view = permit_view_for_result(
+        SimpleNamespace(
+            metadata={**deepcopy(meta), "policy_test_guard_audit": audit}
+        )
+    )
+
+    markup = html.unescape(_render_reason_box(ev, permit_view=guarded_view))
+
+    assert guarded_view.has_permit_basis(ev)
+    assert "10⁶ cells/mL" in markup
+    assert "시험결과 10 6 cells/mL" in markup
+    assert "R14: 유효자릿수 불일치" in markup
+
+
 @pytest.mark.parametrize("audit,current_source", [
     ([], "md_policy_guard"),
     ([{"order_idx":24, "previous_source":"rule"}], "md_policy_guard"),
@@ -268,3 +313,110 @@ def test_runtime_permit_paths_preserve_typography_after_metadata_sanitizing(corp
 
     assert original_view.line_edits
     assert restored.line_edits == original_view.line_edits
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["permit_group_deterministic", "permit_group_llm_grounded"],
+)
+def test_grounded_group_reason_uses_permit_typography_without_rewriting_sp_result(
+    source,
+):
+    raw_basis = "10 6 cells/mL 이상이어야 한다."
+    view = PermitTextView(
+        line_edits=((raw_basis, "10⁶ cells/mL 이상이어야 한다."),)
+    )
+    ev = Evaluation(
+        source=source,
+        comparison_completed=True,
+        final_status="검수합격",
+        reason=(
+            "허가서 필수 조건과 SP 시험결과가 일치하여 검수합격입니다. "
+            f"허가 기준: {raw_basis} SP 결과: 10 6 cells/mL"
+        ),
+    )
+
+    markup = html.unescape(_render_reason_box(ev, permit_view=view))
+
+    assert view.has_permit_basis(ev)
+    assert "허가 기준: 10⁶ cells/mL 이상이어야 한다." in markup
+    assert "SP 결과: 10 6 cells/mL" in markup
+
+
+def test_deterministic_group_failure_formats_only_the_quoted_permit_basis():
+    raw_basis = "10 6 cells/mL 이상이어야 한다."
+    view = PermitTextView(
+        line_edits=((raw_basis, "10⁶ cells/mL 이상이어야 한다."),)
+    )
+    ev = Evaluation(
+        source="permit_group_deterministic",
+        comparison_completed=True,
+        final_status="검수불합격",
+        reason=(
+            f"허가서에 '{raw_basis}' 기준이 있으나 "
+            "시험결과 10 6 cells/mL가 충족하지 않아 검수불합격입니다."
+        ),
+    )
+
+    markup = html.unescape(_render_reason_box(ev, permit_view=view))
+
+    assert "허가서에 '10⁶ cells/mL 이상이어야 한다.' 기준" in markup
+    assert "시험결과 10 6 cells/mL" in markup
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["permit_group_hold", "permit_group_grounding", "rule_before"],
+)
+def test_ungrounded_group_sources_do_not_claim_permit_typography(source):
+    raw_basis = "10 6 cells/mL 이상이어야 한다."
+    view = PermitTextView(
+        line_edits=((raw_basis, "10⁶ cells/mL 이상이어야 한다."),)
+    )
+    ev = Evaluation(
+        source=source,
+        comparison_completed=True,
+        final_status="검수보류",
+        reason=f"허가 기준: {raw_basis}",
+    )
+
+    markup = html.unescape(_render_reason_box(ev, permit_view=view))
+
+    assert not view.has_permit_basis(ev)
+    assert "10⁶ cells/mL" not in markup
+    assert raw_basis in markup
+
+
+@pytest.mark.parametrize(
+    "previous_source, expected",
+    [
+        ("permit_group_deterministic", True),
+        ("permit_group_llm_grounded", True),
+        ("permit_group_hold", False),
+        ("permit_group_grounding", False),
+    ],
+)
+def test_md_guard_recovers_only_grounded_group_permit_provenance(
+    previous_source,
+    expected,
+):
+    view = permit_view_for_result(
+        SimpleNamespace(
+            metadata={
+                "policy_test_guard_audit": [
+                    {
+                        "record_position": 3,
+                        "order_idx": 24,
+                        "previous_source": previous_source,
+                    }
+                ]
+            }
+        )
+    )
+    ev = Evaluation(
+        order_idx=24,
+        record_position=3,
+        source="md_policy_guard",
+    )
+
+    assert view.has_permit_basis(ev) is expected

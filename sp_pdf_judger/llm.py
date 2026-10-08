@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field, PrivateAttr
 
 from .clova_client import create_clova_client, request_structured_response
-from .clova_transport import allows_schema_fallback, service_error
+from .clova_transport import ClovaServiceError, allows_schema_fallback, service_error
 from .config import (
     BASE_DIR,
     CLOVA_API_KEY,
@@ -132,6 +132,8 @@ class ClovaJudgeClient:
                 }
             )
             print(f"[LLM_GROUP_JUDGE_ERROR] {error_type}")
+            if isinstance(exc, ClovaServiceError):
+                raise
             return None
 
         self.success_count += 1

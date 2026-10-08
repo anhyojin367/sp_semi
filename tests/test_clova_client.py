@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import pytest
 from pydantic import BaseModel
 
 from sp_pdf_judger.clova_client import request_structured_response
+from sp_pdf_judger.clova_transport import ClovaServiceError
 
 
 class DemoResponse(BaseModel):
@@ -62,10 +64,9 @@ def test_one_attempt_option_does_not_retry_provider_429(monkeypatch) -> None:
 
     completions = AlwaysLimited()
     client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
-    monkeypatch.setattr("sp_pdf_judger.clova_client.time.sleep", lambda _: None)
+    monkeypatch.setattr("sp_pdf_judger.clova_transport._GATES", {})
 
-    import pytest
-    with pytest.raises(RateLimitError):
+    with pytest.raises(ClovaServiceError) as failed:
         request_structured_response(
             client=client,
             model="HCX-007",
@@ -75,3 +76,4 @@ def test_one_attempt_option_does_not_retry_provider_429(monkeypatch) -> None:
         )
 
     assert completions.calls == 1
+    assert failed.value.kind == "rate_limit"

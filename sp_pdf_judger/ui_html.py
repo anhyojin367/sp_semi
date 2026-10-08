@@ -16,7 +16,11 @@ from .config import FAIL_LABEL, HOLD_LABEL, PASS_LABEL, STATUS_COLORS
 from .schemas import ProcessingResult, Summary, TreeNode
 from .utils import html_escape
 from .review_presentation import render_reason
-from .permit_text_view import EMPTY_VIEW, permit_reason_view, permit_view_for_result
+from .permit_text_view import (
+    EMPTY_VIEW,
+    permit_reason_view,
+    permit_view_for_result,
+)
 
 
 def render_summary_card(summary: Summary) -> str:
@@ -794,7 +798,7 @@ def _render_reason_box(ev, *, permit_view=EMPTY_VIEW) -> str:
 
     rows = getattr(ev, "lot_judgements", None) or []
     is_permit = permit_view.has_permit_basis(ev)
-    is_permit_reason = getattr(ev, "source", "").startswith("permit_pdf")
+    is_permit_reason = is_permit
     readable_quotes = []
 
     def display_basis(value):

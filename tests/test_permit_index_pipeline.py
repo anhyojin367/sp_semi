@@ -144,6 +144,14 @@ def test_pipeline_uses_only_resolver_authorized_hashes(pipeline_env, monkeypatch
         assert pipeline_env.extraction_calls == []
 
 
+def test_pipeline_rejects_permit_changed_after_resolution_before_run(pipeline_env):
+    pipeline = _pipeline(pipeline_env)
+    pipeline_env.permit.write_bytes(b"permit changed after resolver validation")
+
+    with pytest.raises(RuntimeError, match="허가서.*변경"):
+        _run(pipeline, pipeline_env)
+
+
 def test_policy_context_reuses_exact_store_and_ordered_indexed_pages(pipeline_env, monkeypatch):
     sentinel = SimpleNamespace(source_documents=[
         PermitSourceDocument(str(pipeline_env.permit), ((2, "OCR second"), (1, "native first"))),

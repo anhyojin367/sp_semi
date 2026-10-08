@@ -1092,6 +1092,19 @@ class DocumentJudgePipeline:
         rule_book = RuleBook(self.rule_dir) if self.rule_dir else RuleBook()
         receipt = review_receipt(pdf_path, self.permit_store.permit_pdf_paths, rule_book.fingerprint,
                                  llm_enabled=self.llm_client.enabled, model=self.llm_client.model)
+        resolved_permit_hashes = getattr(
+            self.permit_store, "pdf_sha256_by_path", {}
+        )
+        for path, item in zip(self.permit_store.permit_pdf_paths, receipt["permits"]):
+            expected_hash = resolved_permit_hashes.get(Path(path).resolve())
+            current_hash = item.get("sha256")
+            if expected_hash and (
+                not current_hash or current_hash.casefold() != expected_hash.casefold()
+            ):
+                raise RuntimeError(
+                    "허가서 파일이 확인된 버전 이후 변경되었습니다. "
+                    "변경된 파일로 다시 검수해 주세요."
+                )
         from .rule_profile import resolve_rule_product
         rule_product, rule_profile_audit = resolve_rule_product(self.product, self.permit_store, rule_book)
         search_aliases = rule_book.search_alias_groups(rule_product)

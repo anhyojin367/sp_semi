@@ -14,13 +14,20 @@ from sp_pdf_judger.permit_catalog import (
 )
 
 
-def _catalog(tmp_path: Path, *, sha256: str) -> Path:
+def _catalog(
+    tmp_path: Path,
+    *,
+    sha256: str,
+    companies: list[str] | None = None,
+    products: list[str] | None = None,
+    evaluation_mode: str = "deterministic_first",
+) -> Path:
     package = tmp_path / "package"
     (package / "permits" / "documents").mkdir(parents=True)
     (package / "permits" / "documents" / "fixture.pdf").write_bytes(b"permit")
     (package / "permits" / "catalog.json").write_text(
         json.dumps(
-            {"permits": [{"policy_id": "fixture_policy", "companies": ["SK바이오사이언스", "에스케이바이오사이언스", "SK bioscience"], "products": ["스카이코비원멀티주", "스카이코비원", "SKYCovione"], "path": "permits/documents/fixture.pdf", "sha256": sha256, "authoritative": True, "ignore_section_numbers": True, "require_llm": True, "ocr_mode": "auto"}]},
+            {"permits": [{"policy_id": "fixture_policy", "companies": companies or ["SK바이오사이언스", "에스케이바이오사이언스", "SK bioscience"], "products": products or ["스카이코비원멀티주", "스카이코비원", "SKYCovione"], "path": "permits/documents/fixture.pdf", "sha256": sha256, "authoritative": True, "ignore_section_numbers": True, "require_llm": True, "ocr_mode": "auto", "evaluation_mode": evaluation_mode}]},
             ensure_ascii=False,
         ), encoding="utf-8"
     )
@@ -152,11 +159,43 @@ def test_non_target_catalog_policies_remain_legacy(tmp_path):
     )
     # The shipped catalog currently contains only the target. Also exercise a
     # valid non-target entry so this default-mode check is never vacuous.
-    package = _catalog(tmp_path, sha256="85441a43c7cb9f242a5c20c6648026689c795ad4e8321e215bf68d48fc9a4b1c")
-    result = resolve_permits([], "SK bioscience", "SKYCovione", package)
+    package = _catalog(
+        tmp_path,
+        sha256="85441a43c7cb9f242a5c20c6648026689c795ad4e8321e215bf68d48fc9a4b1c",
+        companies=["Other Biopharma"],
+        products=["Other Vaccine"],
+        evaluation_mode="legacy",
+    )
+    result = resolve_permits([], "Other Biopharma", "Other Vaccine", package)
     assert result.catalog_valid is True
     assert result.policy.policy_id == "fixture_policy"
     assert result.policy.evaluation_mode == "legacy"
+
+
+def test_non_target_catalog_without_evaluation_mode_keeps_legacy_default(tmp_path):
+    package = _catalog(
+        tmp_path,
+        sha256="85441a43c7cb9f242a5c20c6648026689c795ad4e8321e215bf68d48fc9a4b1c",
+        companies=["Existing Biopharma"],
+        products=["Existing Product"],
+        evaluation_mode="legacy",
+    )
+    catalog_path = package / "permits" / "catalog.json"
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    catalog["permits"][0].pop("evaluation_mode")
+    catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+
+    result = resolve_permits(
+        [],
+        "Existing Biopharma",
+        "Existing Product",
+        package,
+    )
+
+    assert result.policy is not None
+    assert result.policy.policy_id == "fixture_policy"
+    assert result.policy.evaluation_mode == "legacy"
+    assert result.catalog_valid is True
 
 
 def test_shipped_dongkook_sky_covione_does_not_widen_sk_policy_scope():
@@ -240,6 +279,187 @@ def test_submission_linked_non_target_catalog_parse_error_does_not_fail_closed(
     assert result.policy.evaluation_mode == "legacy"
     assert result.paths == (linked.resolve(),)
     assert result.catalog_valid is None
+
+
+def test_target_catalog_parse_error_keeps_authoritative_grouped_policy_fail_closed(
+    tmp_path,
+):
+    package = tmp_path / "package"
+    (package / "permits").mkdir(parents=True)
+    (package / "permits" / "catalog.json").write_text(
+        "{invalid json",
+        encoding="utf-8",
+    )
+
+    result = resolve_permits(
+        [],
+        "SK바이오사이언스",
+        "스카이코비원멀티주",
+        package,
+    )
+
+    assert result.policy is not None
+    assert result.policy.authoritative is True
+    assert result.policy.evaluation_mode == "deterministic_first"
+    assert result.catalog_valid is False
+    assert result.paths == ()
+    assert any("catalog error" in error for error in result.errors)
+
+
+def test_submission_linked_target_catalog_parse_error_keeps_grouped_policy_fail_closed(
+    tmp_path,
+):
+    package = tmp_path / "package"
+    (package / "permits").mkdir(parents=True)
+    (package / "permits" / "catalog.json").write_text(
+        "{invalid json",
+        encoding="utf-8",
+    )
+    linked = tmp_path / "linked.pdf"
+    linked.write_bytes(b"linked permit")
+
+    result = resolve_submission_permits(
+        [linked],
+        "SK바이오사이언스",
+        "스카이코비원멀티주",
+        package,
+    )
+
+    assert result.policy is not None
+    assert result.policy.authoritative is True
+    assert result.policy.evaluation_mode == "deterministic_first"
+    assert result.catalog_valid is False
+    assert result.paths == (linked.resolve(),)
+    assert any("catalog error" in error for error in result.errors)
+
+
+def test_submission_target_catalog_failure_changes_resolution_fingerprint(tmp_path):
+    package = _catalog(
+        tmp_path,
+        sha256="85441a43c7cb9f242a5c20c6648026689c795ad4e8321e215bf68d48fc9a4b1c",
+    )
+    linked = tmp_path / "linked.pdf"
+    linked.write_bytes(b"linked permit")
+    trusted = resolve_submission_permits(
+        [linked],
+        "SK바이오사이언스",
+        "스카이코비원멀티주",
+        package,
+    )
+    (package / "permits" / "catalog.json").write_text(
+        "{invalid json",
+        encoding="utf-8",
+    )
+
+    rejected = resolve_submission_permits(
+        [linked],
+        "SK바이오사이언스",
+        "스카이코비원멀티주",
+        package,
+    )
+
+    assert trusted.catalog_valid is None
+    assert rejected.catalog_valid is False
+    assert rejected.fingerprint != trusted.fingerprint
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_malformed_matching_target_entry_keeps_grouped_policy_fail_closed(
+    tmp_path,
+    linked,
+):
+    package = tmp_path / "package"
+    (package / "permits").mkdir(parents=True)
+    (package / "permits" / "catalog.json").write_text(
+        json.dumps(
+            {
+                "permits": [
+                    {
+                        "companies": ["SK바이오사이언스"],
+                        "products": ["스카이코비원멀티주"],
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    uploaded = tmp_path / "linked.pdf"
+    uploaded.write_bytes(b"linked permit")
+    resolver = resolve_submission_permits if linked else resolve_permits
+
+    result = resolver(
+        [uploaded] if linked else [],
+        "SK바이오사이언스",
+        "스카이코비원멀티주",
+        package,
+    )
+
+    assert result.policy is not None
+    assert result.policy.authoritative is True
+    assert result.policy.evaluation_mode == "deterministic_first"
+    assert result.catalog_valid is False
+    assert result.paths == ((uploaded.resolve(),) if linked else ())
+    assert any("catalog error" in error for error in result.errors)
+
+
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize(
+    "field,bad_value",
+    [
+        ("evaluation_mode", "__missing__"),
+        ("evaluation_mode", "legacy"),
+        ("evaluation_mode", 123),
+        ("authoritative", "false"),
+    ],
+)
+def test_malformed_shipped_target_policy_cannot_weaken_grouped_mode(
+    tmp_path,
+    linked,
+    field,
+    bad_value,
+):
+    package = tmp_path / "package"
+    documents = package / "permits" / "documents"
+    documents.mkdir(parents=True)
+    catalog_pdf = documents / "fixture.pdf"
+    catalog_pdf.write_bytes(b"permit")
+    entry = {
+        "policy_id": "sk_bioscience_sky_covione_multidose",
+        "companies": ["SK바이오사이언스"],
+        "products": ["스카이코비원멀티주"],
+        "path": "permits/documents/fixture.pdf",
+        "sha256": hashlib.sha256(b"permit").hexdigest(),
+        "authoritative": True,
+        "ignore_section_numbers": True,
+        "require_llm": True,
+        "ocr_mode": "auto",
+        "evaluation_mode": "deterministic_first",
+    }
+    if bad_value == "__missing__":
+        entry.pop(field)
+    else:
+        entry[field] = bad_value
+    (package / "permits" / "catalog.json").write_text(
+        json.dumps({"permits": [entry]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    uploaded = tmp_path / "linked.pdf"
+    uploaded.write_bytes(b"linked permit")
+    resolver = resolve_submission_permits if linked else resolve_permits
+
+    result = resolver(
+        [uploaded] if linked else [],
+        "SK바이오사이언스",
+        "스카이코비원멀티주",
+        package,
+    )
+
+    assert result.policy is not None
+    assert result.policy.authoritative is True
+    assert result.policy.evaluation_mode == "deterministic_first"
+    assert result.catalog_valid is False
+    assert result.paths == ((uploaded.resolve(),) if linked else ())
 
 
 def test_resolution_exposes_one_precomputed_hash_per_canonical_valid_path_in_order(tmp_path):

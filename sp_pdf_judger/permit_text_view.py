@@ -18,6 +18,14 @@ _SUPERSCRIPT = str.maketrans("0123456789+-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻"
 _DOCUMENT_NUMBER = re.compile(r"문서\s*확인\s*번호\s*[:：]\s*\S.*")
 _PAGE_NUMBER = re.compile(r"(?:\d+\s*/\s*\d+|[-–]\s*\d+\s*[-–])")
 _STRUCTURED = re.compile(r"(?:[•●▪]|\d+(?:\.\d+)*[.)]\s|[①-⑳])")
+_GROUNDED_GROUP_SOURCES = frozenset(
+    {"permit_group_deterministic", "permit_group_llm_grounded"}
+)
+
+
+def is_permit_basis_source(source: str | None) -> bool:
+    value = str(source or "")
+    return value.startswith("permit_pdf") or value in _GROUNDED_GROUP_SOURCES
 
 
 def _structured(line: str) -> bool:
@@ -68,7 +76,7 @@ class PermitTextView:
         # MD guards replace the verdict/source but retain normalized_criteria.
         # Recover its provenance only from the saved guard audit, never from
         # the test name or a criterion that happens to resemble a permit.
-        if source.startswith("permit_pdf"):
+        if is_permit_basis_source(source):
             return True
         if source != "md_policy_guard":
             return False
@@ -186,7 +194,7 @@ def permit_view_for_result(result) -> PermitTextView:
     guard_audit = [
         row for row in meta.get("policy_test_guard_audit", [])
         if isinstance(row, dict)
-        and str(row.get("previous_source") or "").startswith("permit_pdf")
+        and is_permit_basis_source(row.get("previous_source"))
     ]
     guarded_positions = frozenset(
         row["record_position"] for row in guard_audit
@@ -212,5 +220,18 @@ def permit_reason_view(reason: str | None, criteria: str | None, view: PermitTex
     if basis and basis in text:
         return text.replace(basis, view.format_quote(basis))
     # A clause-specific/table-row reason may quote a subset of the main basis.
-    return re.sub(r"(허가서 기준(?:은)? ')([\s\S]*?)('(?:을|이고|이나|이))",
-                  lambda m: m[1] + view.format_quote(m[2]) + m[3], text)
+    formatted = re.sub(
+        r"(허가서 기준(?:은)? ')([\s\S]*?)('(?:을|이고|이나|이))",
+        lambda match: match[1] + view.format_quote(match[2]) + match[3],
+        text,
+    )
+    formatted = re.sub(
+        r"(허가서에\s*')([\s\S]*?)('\s*기준(?:이|은|으로)?)",
+        lambda match: match[1] + view.format_quote(match[2]) + match[3],
+        formatted,
+    )
+    return re.sub(
+        r"(허가\s*기준:\s*)([\s\S]*?)(?=\s+SP\s*결과:|$)",
+        lambda match: match[1] + view.format_quote(match[2]),
+        formatted,
+    )
