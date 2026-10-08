@@ -1,6 +1,8 @@
 from sp_pdf_judger.permit_llm_protocol import (
     PermitCandidate, GroundedPermitResponse, ClauseDecision, parse_candidates, grounded_verdict,
     GroundedConditionDecision, GroundedGroupResponse,
+    GroundedGroupBatchItem, GroundedGroupBatchResponse,
+    GroundedGroupBatchWireItem,
 )
 
 CANDIDATE = PermitCandidate(1, "세포시험", "재료 > CHO 마스터 세포주", "세포농도는 2 이상이어야 한다. 생존율은 90% 이상이어야 한다.",
@@ -130,6 +132,33 @@ def test_group_protocol_models_forbid_extra_fields_and_require_source_ids():
     import pytest
     with pytest.raises(Exception):
         GroundedGroupResponse.model_validate({**response.model_dump(), "invented": True})
+
+
+def test_batch_wire_keeps_items_separate_until_strict_item_validation():
+    batch = GroundedGroupBatchResponse(
+        items=[
+            GroundedGroupBatchWireItem(
+                group_id="group-1",
+                selected_evidence_id="evidence-1",
+                decisions=[],
+                status="검수보류",
+                reason="확인",
+            ),
+            GroundedGroupBatchWireItem(
+                group_id="group-2",
+                selected_evidence_id=123,
+                decisions=[],
+                status="검수보류",
+                reason="잘못된 항목",
+            ),
+        ]
+    )
+
+    valid = GroundedGroupBatchItem.model_validate(batch.items[0].model_dump())
+    assert valid.group_id == "group-1"
+    import pytest
+    with pytest.raises(Exception):
+        GroundedGroupBatchItem.model_validate(batch.items[1].model_dump())
 
 
 def test_group_client_uses_one_schema_request_without_retry_or_repair(monkeypatch):
