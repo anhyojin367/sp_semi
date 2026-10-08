@@ -161,6 +161,34 @@ def test_batch_wire_keeps_items_separate_until_strict_item_validation():
         GroundedGroupBatchItem.model_validate(batch.items[1].model_dump())
 
 
+def test_batch_wire_schema_uses_only_explicit_supported_field_types():
+    schema = GroundedGroupBatchResponse.model_json_schema()
+    wire = schema["$defs"]["GroundedGroupBatchWireItem"]
+
+    assert "group_id" in wire["required"]
+    for name, field_schema in wire["properties"].items():
+        assert field_schema != {}, name
+        assert any(
+            marker in field_schema for marker in ("type", "anyOf", "$ref")
+        ), name
+
+
+def test_batch_prompt_retains_single_group_grounding_safety_instructions():
+    from sp_pdf_judger.permit_group_batching import PermitGroupBatchRequest
+    from sp_pdf_judger.permit_llm_protocol import build_group_batch_prompt
+
+    request = PermitGroupBatchRequest(
+        group_id="group-1",
+        payload={"group": {"group_id": "group-1"}},
+        serialized_payload='{"group":{"group_id":"group-1"}}',
+    )
+    prompt = build_group_batch_prompt((request,))
+
+    assert "제조단계, 시험명, 명시적 제조번호와 호환되는 후보" in prompt
+    assert "같은 관측 fact를 근거 없이 반복 사용하지 않는다" in prompt
+    assert "새로운 기준이나 근거를 만들지 않는다" in prompt
+
+
 def test_group_client_uses_one_schema_request_without_retry_or_repair(monkeypatch):
     from types import SimpleNamespace
     from sp_pdf_judger.llm import ClovaJudgeClient
@@ -282,24 +310,27 @@ def test_group_client_propagates_provider_service_failure(monkeypatch):
 
 
 def _batch_requests(count=6):
-    import json
+    from types import SimpleNamespace
 
-    from sp_pdf_judger.permit_group_batching import PermitGroupBatchRequest
+    from sp_pdf_judger.permit_group_batching import make_group_batch_request
 
     requests = []
     for index in range(count):
         group_id = f"group-{index + 1}"
-        payload = {"group_id": group_id}
         requests.append(
-            PermitGroupBatchRequest(
-                group_id=group_id,
-                payload=payload,
-                serialized_payload=json.dumps(
-                    payload,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
+            make_group_batch_request(
+                group=SimpleNamespace(
+                    group_id=group_id,
+                    stage_key="stage",
+                    test_key="test",
+                    method_key=None,
+                    batch="LOT-A",
+                    batch_evidence=None,
+                    facts=(),
                 ),
+                candidates=(),
+                conditions=(),
+                executions=(),
             )
         )
     return tuple(requests)
