@@ -20,7 +20,15 @@ from .config import (
     PASS_LABEL,
 )
 from .utils import clean_text
-from .permit_llm_protocol import GroundedPermitResponse, parse_candidates, build_prompt, grounded_verdict, repair_contract
+from .permit_llm_protocol import (
+    GroundedGroupResponse,
+    GroundedPermitResponse,
+    build_group_prompt,
+    build_prompt,
+    grounded_verdict,
+    parse_candidates,
+    repair_contract,
+)
 
 
 class JudgeResponse(BaseModel):
@@ -82,6 +90,56 @@ class ClovaJudgeClient:
 
     def set_domain_detail_context(self, context: str | None) -> None:
         self.domain_detail_context = clean_text(context)
+
+    def explain_permit_group_once(
+        self,
+        *,
+        group,
+        candidates,
+        conditions,
+        executions,
+    ) -> GroundedGroupResponse | None:
+        """Issue the single allowed provider request for one ambiguous group."""
+        if not self.enabled or self.client is None:
+            return None
+
+        prompt = build_group_prompt(
+            group=group,
+            candidates=candidates,
+            conditions=conditions,
+            executions=executions,
+        )
+        group_id = str(getattr(group, "group_id", "") or "")
+        try:
+            self.call_count += 1
+            result = request_structured_response(
+                client=self.client,
+                model=self.model,
+                prompt=prompt,
+                response_model=GroundedGroupResponse,
+                max_completion_tokens=self.max_completion_tokens,
+                use_schema=True,
+                max_provider_attempts=1,
+            )
+        except Exception as exc:
+            error_type = type(exc).__name__
+            self.last_error = f"Permit group request failed: {error_type}"
+            self.permit_audit.append(
+                {
+                    "group_id": group_id,
+                    "event": "group_request_failed",
+                    "error_type": error_type,
+                }
+            )
+            print(f"[LLM_GROUP_JUDGE_ERROR] {error_type}")
+            return None
+
+        self.success_count += 1
+        self.last_error = ""
+        self.permit_audit.append(
+            {"group_id": group_id, "event": "group_response_parsed"}
+        )
+        return result
 
     def explain(
         self,

@@ -2504,6 +2504,171 @@ class JudgeEngine:
             parts.append(f"{name}: {value}")
         return "\n".join(parts)
 
+    def judge_permit_group(self, group, conditions_by_evidence_id):
+        """Judge one explicit stage/batch/test group against indexed permit IR.
+
+        This is an additive entry point for the indexed pipeline.  The legacy
+        ``judge_record`` path intentionally remains untouched until the grouped
+        pipeline is wired in a later task.
+        """
+        from .permit_group_judgement import (
+            GroupVerdict,
+            classify_group,
+            execute_permit_conditions,
+            validate_group_response,
+        )
+
+        def hold(reason_code: str, *, condition_ids=(), evidence_ids=()):
+            return GroupVerdict(
+                status=HOLD_LABEL,
+                reason=f"허가서 그룹 근거를 확정할 수 없어 검수보류입니다. ({reason_code})",
+                source="permit_group_hold",
+                group_id=group.group_id,
+                gate_path="hold_without_llm",
+                condition_ids=tuple(condition_ids),
+                fact_ids=tuple(fact.fact_id for fact in group.facts),
+                evidence_ids=tuple(evidence_ids),
+            )
+
+        store = self.permit_store
+        candidate_ids = tuple(dict.fromkeys(group.candidate_evidence_ids))
+        if self.permit_catalog_valid is False:
+            return hold("permit_catalog_invalid", evidence_ids=candidate_ids)
+        if store is None or not getattr(store, "enabled", False):
+            return hold("permit_store_unavailable", evidence_ids=candidate_ids)
+
+        chunks_by_id = {
+            clean_text(getattr(chunk, "evidence_id", "")): chunk
+            for chunk in getattr(store, "chunks", ())
+            if clean_text(getattr(chunk, "evidence_id", ""))
+        }
+        candidates = tuple(
+            chunks_by_id[evidence_id]
+            for evidence_id in candidate_ids
+            if evidence_id in chunks_by_id
+        )
+        conditions = tuple(
+            condition
+            for evidence_id in candidate_ids
+            for condition in conditions_by_evidence_id.get(evidence_id, ())
+        )
+
+        # Index-integrity errors are global.  Page OCR errors only invalidate a
+        # candidate whose source-page span overlaps the unreadable page.
+        candidate_pages: set[int] = set()
+        for candidate in candidates:
+            page_start = getattr(candidate, "page_start", None)
+            page_end = getattr(candidate, "page_end", None)
+            if page_start is None:
+                page_start = getattr(candidate, "page_number", None)
+            if page_end is None:
+                page_end = page_start
+            if isinstance(page_start, int) and isinstance(page_end, int):
+                candidate_pages.update(range(page_start, page_end + 1))
+
+        for raw_error in getattr(store, "extraction_errors", ()) or ():
+            error = clean_text(raw_error)
+            folded = error.casefold()
+            if folded.startswith("permit index ") or re.search(
+                r"^(?:could not read permit pdf:|could not extract permit |could not render permit ocr pages:)",
+                folded,
+            ):
+                return hold(
+                    "permit_index_unusable",
+                    condition_ids=(condition.condition_id for condition in conditions),
+                    evidence_ids=candidate_ids,
+                )
+            unreadable = re.match(r"^permit ocr page (\d+) is unreadable$", folded)
+            if unreadable and int(unreadable.group(1)) in candidate_pages:
+                return hold(
+                    "permit_candidate_page_unreadable",
+                    condition_ids=(condition.condition_id for condition in conditions),
+                    evidence_ids=candidate_ids,
+                )
+
+        executions = execute_permit_conditions(conditions, group.facts)
+        gate = classify_group(group, candidates, conditions, executions)
+        if gate.path == "hold_without_llm":
+            return hold(
+                gate.reason_code,
+                condition_ids=(execution.condition_id for execution in executions),
+                evidence_ids=(candidate.evidence_id for candidate in candidates),
+            )
+
+        if gate.path == "deterministic":
+            by_id = {condition.condition_id: condition for condition in conditions}
+            failures = tuple(execution for execution in executions if execution.status == "fail")
+            pending = tuple(execution for execution in executions if execution.status == "hold")
+            if failures:
+                status = FAIL_LABEL
+                quotes = [
+                    clean_text(by_id[execution.condition_id].quote)
+                    for execution in failures
+                    if execution.condition_id in by_id
+                    and clean_text(by_id[execution.condition_id].quote)
+                ]
+                reason = "허가서 기준과 일치하지 않아 검수불합격입니다."
+                if quotes:
+                    reason = f"허가서에 '{quotes[0]}' 기준이 있으나 시험결과가 충족하지 않아 검수불합격입니다."
+            elif pending:
+                # Defensive closure: the classifier should normally route this
+                # state to HOLD or semantic ambiguity, never PASS.
+                status = HOLD_LABEL
+                reason = "허가서의 모든 필수 조건을 입증하지 못해 검수보류입니다."
+            else:
+                status = PASS_LABEL
+                reason = "허가서의 모든 구조화 필수 조건을 충족하여 검수합격입니다."
+
+            return GroupVerdict(
+                status=status,
+                reason=reason,
+                source="permit_group_deterministic",
+                group_id=group.group_id,
+                gate_path="deterministic",
+                condition_ids=tuple(execution.condition_id for execution in executions),
+                fact_ids=tuple(dict.fromkeys(
+                    fact_id for execution in executions for fact_id in execution.fact_ids
+                )),
+                evidence_ids=tuple(candidate.evidence_id for candidate in candidates),
+            )
+
+        client = self.llm_client
+        if client is None or not getattr(client, "enabled", False):
+            return hold(
+                "llm_unavailable",
+                condition_ids=(execution.condition_id for execution in executions),
+                evidence_ids=(candidate.evidence_id for candidate in candidates),
+            )
+        try:
+            response = client.explain_permit_group_once(
+                group=group,
+                candidates=candidates,
+                conditions=conditions,
+                executions=executions,
+            )
+        except Exception:
+            response = None
+        if response is None:
+            return hold(
+                "llm_response_unavailable",
+                condition_ids=(execution.condition_id for execution in executions),
+                evidence_ids=(candidate.evidence_id for candidate in candidates),
+            )
+        try:
+            return validate_group_response(
+                response,
+                group,
+                candidates,
+                conditions,
+                executions,
+            )
+        except Exception:
+            return hold(
+                "llm_grounding_invalid",
+                condition_ids=(execution.condition_id for execution in executions),
+                evidence_ids=(candidate.evidence_id for candidate in candidates),
+            )
+
     def _search_rag_contexts(self, query: str, top_k: int = 9) -> list[str]:
         if self.rag_store is None:
             return []

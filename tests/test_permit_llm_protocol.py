@@ -1,5 +1,6 @@
 from sp_pdf_judger.permit_llm_protocol import (
     PermitCandidate, GroundedPermitResponse, ClauseDecision, parse_candidates, grounded_verdict,
+    GroundedConditionDecision, GroundedGroupResponse,
 )
 
 CANDIDATE = PermitCandidate(1, "세포시험", "재료 > CHO 마스터 세포주", "세포농도는 2 이상이어야 한다. 생존율은 90% 이상이어야 한다.",
@@ -110,3 +111,98 @@ def test_repair_must_not_accept_same_invalid_classification_twice(monkeypatch):
     result = ClovaJudgeClient._ground_permit_result(client, invalid, [CANDIDATE], "record", "prompt")
     assert result.status == "검수보류" and len(calls) == 1
     assert "procedure" in result.reason
+
+
+def test_group_protocol_models_forbid_extra_fields_and_require_source_ids():
+    decision = GroundedConditionDecision(
+        condition_id="condition-1",
+        status="pass",
+        fact_ids=["fact-1"],
+        quote="80% 이상이어야 한다.",
+    )
+    response = GroundedGroupResponse(
+        selected_evidence_id="evidence-1",
+        decisions=[decision],
+        status="검수합격",
+        reason="확인했습니다.",
+    )
+    assert response.decisions[0].fact_ids == ["fact-1"]
+    import pytest
+    with pytest.raises(Exception):
+        GroundedGroupResponse.model_validate({**response.model_dump(), "invented": True})
+
+
+def test_group_client_uses_one_schema_request_without_retry_or_repair(monkeypatch):
+    from types import SimpleNamespace
+    from sp_pdf_judger.llm import ClovaJudgeClient
+    calls = []
+    response = GroundedGroupResponse(
+        selected_evidence_id="evidence-1",
+        decisions=[],
+        status="검수보류",
+        reason="근거가 부족합니다.",
+    )
+    monkeypatch.setattr(
+        "sp_pdf_judger.llm.request_structured_response",
+        lambda **kwargs: calls.append(kwargs) or response,
+    )
+    client = SimpleNamespace(
+        enabled=True,
+        client=object(),
+        model="test",
+        max_completion_tokens=1024,
+        call_count=0,
+        success_count=0,
+        last_error="",
+        permit_audit=[],
+    )
+
+    result = ClovaJudgeClient.explain_permit_group_once(
+        client,
+        group=SimpleNamespace(
+            group_id="group-1",
+            stage_key="stage",
+            test_key="test",
+            batch="LOT-A",
+            facts=(),
+        ),
+        candidates=(),
+        conditions=(),
+        executions=(),
+    )
+
+    assert result is response
+    assert len(calls) == client.call_count == client.success_count == 1
+    assert calls[0]["use_schema"] is True
+    assert calls[0]["max_provider_attempts"] == 1
+
+
+def test_group_client_exception_returns_none_after_one_attempt(monkeypatch):
+    from types import SimpleNamespace
+    from sp_pdf_judger.llm import ClovaJudgeClient
+    calls = []
+    def fail(**kwargs):
+        calls.append(kwargs)
+        raise RuntimeError("synthetic 429")
+    monkeypatch.setattr("sp_pdf_judger.llm.request_structured_response", fail)
+    client = SimpleNamespace(
+        enabled=True,
+        client=object(),
+        model="test",
+        max_completion_tokens=1024,
+        call_count=0,
+        success_count=0,
+        last_error="",
+        permit_audit=[],
+    )
+    result = ClovaJudgeClient.explain_permit_group_once(
+        client,
+        group=SimpleNamespace(group_id="g", stage_key="s", test_key="t", batch="b", facts=()),
+        candidates=(),
+        conditions=(),
+        executions=(),
+    )
+    assert result is None
+    assert len(calls) == client.call_count == 1
+    assert client.success_count == 0
+    assert "RuntimeError" in client.last_error and "synthetic 429" not in client.last_error

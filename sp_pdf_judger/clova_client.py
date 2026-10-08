@@ -68,7 +68,10 @@ def request_structured_response(
     response_model: type[ResponseModelT],
     max_completion_tokens: int = 4096,
     use_schema: bool = True,
+    max_provider_attempts: int = 5,
 ) -> ResponseModelT:
+    if max_provider_attempts < 1:
+        raise ValueError("max_provider_attempts must be at least 1")
     request: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -97,7 +100,11 @@ def request_structured_response(
                 return response_model.model_validate_json(cache_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 pass
-    response = _completion_with_backoff(client, request)
+    response = _completion_with_backoff(
+        client,
+        request,
+        max_attempts=max_provider_attempts,
+    )
     choices = getattr(response, "choices", None) or []
     if not choices:
         raise ValueError("CLOVA response did not contain any choices")

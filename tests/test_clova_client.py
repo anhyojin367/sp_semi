@@ -45,3 +45,33 @@ def test_clova_structured_request_uses_openai_compatible_chat_api() -> None:
     assert completions.request["max_completion_tokens"] == 1234
     assert completions.request["reasoning_effort"] == "none"
     assert completions.request["response_format"]["type"] == "json_schema"
+
+
+def test_one_attempt_option_does_not_retry_provider_429(monkeypatch) -> None:
+    class RateLimitError(RuntimeError):
+        status_code = 429
+        response = SimpleNamespace(headers={"retry-after": "0"})
+
+    class AlwaysLimited:
+        def __init__(self):
+            self.calls = 0
+
+        def create(self, **kwargs):
+            self.calls += 1
+            raise RateLimitError("rate limited")
+
+    completions = AlwaysLimited()
+    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    monkeypatch.setattr("sp_pdf_judger.clova_client.time.sleep", lambda _: None)
+
+    import pytest
+    with pytest.raises(RateLimitError):
+        request_structured_response(
+            client=client,
+            model="HCX-007",
+            prompt="judge once",
+            response_model=DemoResponse,
+            max_provider_attempts=1,
+        )
+
+    assert completions.calls == 1
