@@ -204,8 +204,8 @@ def test_bridge_resolves_once_and_reuses_one_resolution_for_before_and_after(mon
     resolve_calls = []
     pipeline_calls = []
 
-    def resolve_once(paths, company, product):
-        resolve_calls.append((list(paths), company, product))
+    def resolve_once(paths, company, product, *, product_mapping_id=""):
+        resolve_calls.append((list(paths), company, product, product_mapping_id))
         return resolution
 
     class Pipeline:
@@ -230,15 +230,18 @@ def test_bridge_resolves_once_and_reuses_one_resolution_for_before_and_after(mon
         original_csv_dir=None,
         company="SK bioscience",
         product="SKYCovione",
+        product_mapping_id="dongkook_unknown_sky_m_to_sky_covione",
     )
 
     assert len(resolve_calls) == 1
+    assert resolve_calls[0][3] == "dongkook_unknown_sky_m_to_sky_covione"
     assert len(pipeline_calls) == 2
     assert all(call["permit_resolution"] is resolution for call in pipeline_calls)
     assert pipeline_calls[0]["permit_enabled"] is False
     assert pipeline_calls[1]["permit_pdf_paths"] == [explicit.resolve()]
     assert artifacts["permit_fingerprint"] == "resolved-fingerprint"
     assert artifacts["permit_policy_id"] == "sky"
+    assert artifacts["product_mapping_id"] == "dongkook_unknown_sky_m_to_sky_covione"
     assert artifacts["permit_resolution_errors"] == ["catalog diagnostic"]
 
 
@@ -256,7 +259,11 @@ def test_bridge_runs_after_phase_for_invalid_target_catalog(monkeypatch, tmp_pat
         def run(self, _pdf_path, **_kwargs):
             return SimpleNamespace(extracted_records=[], metadata={})
 
-    monkeypatch.setattr(judgement_bridge, "resolve_permits", lambda *_args: resolution)
+    monkeypatch.setattr(
+        judgement_bridge,
+        "resolve_permits",
+        lambda *_args, **_kwargs: resolution,
+    )
     monkeypatch.setattr(judgement_bridge, "DocumentJudgePipeline", Pipeline)
     monkeypatch.setattr(judgement_bridge, "_write_summary_csv_from_result", lambda *_args: None)
     monkeypatch.setattr(judgement_bridge, "_attach_rule_regression_log", lambda artifacts: artifacts)

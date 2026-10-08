@@ -2,6 +2,8 @@ from pathlib import Path
 
 import pytest
 
+import sp_app as app
+import sp_pdf_judger.permit_catalog as permit_catalog
 from sp_app import (
     InboxDocument,
     ReferenceDocument,
@@ -32,6 +34,29 @@ def test_unknown_dongkook_sky_m_product_maps_to_sky_covione():
     )
 
 
+def test_exact_dongkook_unknown_sky_m_mapping_records_provenance():
+    assert app._resolve_product_mapping(
+        "동국바이오사이언스", "제품명 미확인", "SKY-M260001"
+    ) == (
+        "스카이코비원멀티주",
+        permit_catalog.DONGKOOK_UNKNOWN_SKY_M_MAPPING_ID,
+    )
+
+
+@pytest.mark.parametrize(
+    ("company", "product", "number"),
+    [
+        ("다른회사", "제품명 미확인", "SKY-M260001"),
+        ("동국바이오사이언스", "기존제품", "SKY-M260001"),
+        ("동국바이오사이언스", "제품명 미확인", "OTHER-260001"),
+    ],
+)
+def test_product_mapping_provenance_is_empty_for_other_cases(
+    company, product, number
+):
+    assert app._resolve_product_mapping(company, product, number) == (product, "")
+
+
 def test_unknown_dongkook_sky_m_mapping_does_not_change_company_policy_scope():
     product = _map_unknown_sky_covione_product(
         "동국바이오사이언스",
@@ -56,6 +81,10 @@ def _document(*, company="동국바이오사이언스", product="스카이코비
         received_date="2026.08.26",
         subject="",
     )
+
+
+def test_inbox_document_old_constructor_defaults_mapping_id_to_empty():
+    assert _document().product_mapping_id == ""
 
 
 def _reference(*, company="동국바이오사이언스", product="스카이코비원멀티주", version="v8.0"):

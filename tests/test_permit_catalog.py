@@ -227,6 +227,69 @@ def test_submission_linked_wrong_company_keeps_legacy_mode(tmp_path):
     assert result.policy.evaluation_mode == "legacy"
 
 
+def test_mapped_submission_link_uses_safe_deterministic_policy_only_with_exact_id(
+    tmp_path,
+):
+    linked = tmp_path / "mapped-permit.pdf"
+    linked.write_bytes(b"mapped linked permit")
+
+    result = resolve_submission_permits(
+        [linked],
+        "동국바이오사이언스",
+        "스카이코비원멀티주",
+        product_mapping_id=permit_catalog.DONGKOOK_UNKNOWN_SKY_M_MAPPING_ID,
+    )
+
+    assert result.paths == (linked.resolve(),)
+    assert result.policy == PermitPolicy(
+        policy_id="submission-linked",
+        authoritative=True,
+        ignore_section_numbers=True,
+        require_llm=True,
+        ocr_mode="auto",
+        evaluation_mode="deterministic_first",
+    )
+
+
+@pytest.mark.parametrize("mapping_id", ["", "unknown_mapping"])
+def test_unknown_mapping_id_keeps_dongkook_submission_legacy(tmp_path, mapping_id):
+    linked = tmp_path / f"legacy-{mapping_id or 'empty'}.pdf"
+    linked.write_bytes(b"legacy linked permit")
+
+    result = resolve_submission_permits(
+        [linked],
+        "동국바이오사이언스",
+        "스카이코비원멀티주",
+        product_mapping_id=mapping_id,
+    )
+
+    assert result.policy is not None
+    assert result.policy.evaluation_mode == "legacy"
+
+
+def test_submission_fingerprint_covers_effective_policy_and_mapping_id(tmp_path):
+    linked = tmp_path / "same-permit.pdf"
+    linked.write_bytes(b"same linked permit")
+
+    legacy = resolve_submission_permits(
+        [linked], "동국바이오사이언스", "스카이코비원멀티주"
+    )
+    mapped = resolve_submission_permits(
+        [linked],
+        "동국바이오사이언스",
+        "스카이코비원멀티주",
+        product_mapping_id=permit_catalog.DONGKOOK_UNKNOWN_SKY_M_MAPPING_ID,
+    )
+
+    assert legacy.fingerprint != mapped.fingerprint
+    assert mapped.fingerprint == resolve_submission_permits(
+        [linked],
+        "동국바이오사이언스",
+        "스카이코비원멀티주",
+        product_mapping_id=permit_catalog.DONGKOOK_UNKNOWN_SKY_M_MAPPING_ID,
+    ).fingerprint
+
+
 def test_submission_linked_sk_sky_covione_inherits_grouped_mode(tmp_path):
     linked = tmp_path / "uploaded-target-permit.pdf"
     linked.write_bytes(b"linked target permit")

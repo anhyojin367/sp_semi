@@ -15,6 +15,7 @@ class InboxDocument:
     subject: str
     source: str = "Gmail"
     permit_files: tuple[Path, ...] = ()
+    product_mapping_id: str = ""
 
 
 @dataclass(frozen=True)

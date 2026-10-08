@@ -5,6 +5,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+
+DONGKOOK_UNKNOWN_SKY_M_MAPPING_ID = (
+    "dongkook_unknown_sky_m_to_sky_covione"
+)
+
 @dataclass(frozen=True)
 class PermitPolicy:
     policy_id: str
@@ -236,8 +241,14 @@ def resolve_permits(explicit_paths: Iterable[Path], company: str | None, product
     )
 
 
-def resolve_submission_permits(explicit_paths: Iterable[Path], company: str | None,
-                               product: str | None, package_dir: Path | None = None) -> ResolvedPermit:
+def resolve_submission_permits(
+    explicit_paths: Iterable[Path],
+    company: str | None,
+    product: str | None,
+    package_dir: Path | None = None,
+    *,
+    product_mapping_id: str = "",
+) -> ResolvedPermit:
     """An explicitly linked permit replaces catalog defaults, never mixes with them."""
     paths = tuple(dict.fromkeys(Path(p).resolve() for p in explicit_paths))
     if not paths:
@@ -250,6 +261,8 @@ def resolve_submission_permits(explicit_paths: Iterable[Path], company: str | No
         target_entry = _matching_catalog_entry(root, company, product)
     except (OSError, UnicodeError, json.JSONDecodeError, AttributeError, TypeError, KeyError, ValueError) as exc:
         catalog_errors.append(f"catalog error: {type(exc).__name__}")
+    product_mapping_id = str(product_mapping_id or "").strip()
+    mapped_target = product_mapping_id == DONGKOOK_UNKNOWN_SKY_M_MAPPING_ID
     target_fallback = target_entry is None and _is_sky_covione_target(
         company, product
     )
@@ -265,7 +278,7 @@ def resolve_submission_permits(explicit_paths: Iterable[Path], company: str | No
     valid = tuple(path for path, _ in content_hashes)
     policy = (
         _safe_sky_covione_policy(policy_id="submission-linked")
-        if target_fallback
+        if target_fallback or mapped_target
         else PermitPolicy(
             policy_id="submission-linked",
             authoritative=True,
@@ -291,7 +304,17 @@ def resolve_submission_permits(explicit_paths: Iterable[Path], company: str | No
             ),
         )
     )
-    entry = {"policy_id": policy.policy_id, "company": company, "product": product}
+    entry = {
+        "policy_id": policy.policy_id,
+        "authoritative": policy.authoritative,
+        "ignore_section_numbers": policy.ignore_section_numbers,
+        "require_llm": policy.require_llm,
+        "ocr_mode": policy.ocr_mode,
+        "evaluation_mode": policy.evaluation_mode,
+        "company": company,
+        "product": product,
+        "product_mapping_id": product_mapping_id,
+    }
     hashes_by_path = dict(content_hashes)
     effective_catalog_valid = False if path_errors or target_fallback else None
     fingerprint = _fingerprint(

@@ -24,7 +24,10 @@ from sp_document_models import InboxDocument, ReferenceDocument
 from sp_pdf_judger.domain_details import resolve_domain_detail_profile
 from sp_pdf_judger.policy_engine import policy_fingerprint
 from sp_pdf_judger.extraction_runtime import extraction_fingerprint
-from sp_pdf_judger.permit_catalog import resolve_submission_permits
+from sp_pdf_judger.permit_catalog import (
+    DONGKOOK_UNKNOWN_SKY_M_MAPPING_ID,
+    resolve_submission_permits,
+)
 from sp_pdf_judger.review_presentation import COUNT_HELP
 from sp_simulation_jobs import get_simulation_job, forget_failed_simulation
 from sp_flowchart_data import simulation_structure_notice
@@ -723,6 +726,9 @@ def _render_inline_simulation(product: str, pdf_path: Path | None = None) -> flo
                 original_csv_dir=Path(csv_dir),
                 company=str(getattr(selected_doc_for_judge, "company", "") or ""),
                 product=str(getattr(selected_doc_for_judge, "product", "") or ""),
+                product_mapping_id=str(
+                    getattr(selected_doc_for_judge, "product_mapping_id", "") or ""
+                ),
             )
             if not job.future.done():
                 _render_pending_review(job)
@@ -1484,7 +1490,9 @@ def _document_from_pdf_cached(
     product = _extract_product(text, lower_name)
     version = _extract_version(text, lower_name)
     number = _extract_product_number(text, lower_name)
-    product = _map_unknown_sky_covione_product(company, product, number)
+    product, product_mapping_id = _resolve_product_mapping(
+        company, product, number
+    )
     title = _extract_title(text, filename, product)
     received_date = _extract_received_date(pdf)
     subject = _extract_subject_from_index(pdf)
@@ -1501,6 +1509,7 @@ def _document_from_pdf_cached(
         subject=subject,
         source="직접 업로드" if _index_record(pdf).get("source") == "upload" else "Gmail",
         permit_files=permit_files,
+        product_mapping_id=product_mapping_id,
     )
 
 
@@ -1603,7 +1612,12 @@ def _status_record_for_doc(doc: InboxDocument, index: dict) -> dict | None:
         return None
     if exact.get("extraction_fingerprint") != extraction_fingerprint():
         return None
-    current = resolve_submission_permits(_related_permit_files(doc.path), doc.company, doc.product)
+    current = resolve_submission_permits(
+        _related_permit_files(doc.path),
+        doc.company,
+        doc.product,
+        product_mapping_id=str(getattr(doc, "product_mapping_id", "") or ""),
+    )
     if exact.get("permit_fingerprint") != current.fingerprint:
         return None
     details = resolve_domain_detail_profile(doc.company, doc.product)
@@ -1960,13 +1974,22 @@ def _extract_product_number(text: str, lower_name: str) -> str:
 
 def _map_unknown_sky_covione_product(company: str, product: str, product_number: str) -> str:
     """Map only the identifiable Dongkook SKY-M unknown-product case."""
+    return _resolve_product_mapping(company, product, product_number)[0]
+
+
+def _resolve_product_mapping(
+    company: str,
+    product: str,
+    product_number: str,
+) -> tuple[str, str]:
+    """Return the display product and the exact rule that produced it."""
     if (
         company == "동국바이오사이언스"
         and product == "제품명 미확인"
         and product_number.upper().startswith("SKY-M")
     ):
-        return "스카이코비원멀티주"
-    return product
+        return "스카이코비원멀티주", DONGKOOK_UNKNOWN_SKY_M_MAPPING_ID
+    return product, ""
 
 
 def _extract_received_date(pdf: Path) -> str:

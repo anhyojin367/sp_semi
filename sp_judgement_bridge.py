@@ -176,6 +176,7 @@ def _artifact_key(
     product: str = "",
     detail_fingerprint: str = "",
     permit_fingerprint: str = "",
+    product_mapping_id: str = "",
 ) -> str:
     permit_sig = "::".join(_file_sig(path) for path in permit_paths) if permit_paths else "no_permit"
     csv_sig = _file_sig(original_csv_dir) if original_csv_dir else "no_csv_dir"
@@ -186,7 +187,8 @@ def _artifact_key(
         f"{_file_sig(pdf_path)}::"
         f"{permit_sig}::"
         f"{csv_sig}::"
-        f"{company.strip()}::{product.strip()}::{detail_fingerprint}::{permit_fingerprint}::{policy_fingerprint()}::"
+        f"{company.strip()}::{product.strip()}::{product_mapping_id.strip()}::"
+        f"{detail_fingerprint}::{permit_fingerprint}::{policy_fingerprint()}::"
         f"{permit_evaluation_fingerprint()}"
     )
 
@@ -618,6 +620,9 @@ def _remember_judgement_artifacts(artifacts: dict[str, Any]) -> None:
         "permit_extraction_diagnostics": list(artifacts.get("permit_extraction_diagnostics", []) or []),
         "company": str(artifacts.get("company") or ""),
         "product": str(artifacts.get("product") or ""),
+        "product_mapping_id": str(
+            artifacts.get("product_mapping_id") or ""
+        ),
         "detail_fingerprint": str(artifacts.get("detail_fingerprint") or ""),
         "detail_sources": list(artifacts.get("detail_sources", []) or []),
     }
@@ -1299,13 +1304,22 @@ def _attach_rule_regression_log(artifacts: dict[str, Any]) -> dict[str, Any]:
     return artifacts
 
 
-def get_judgement_job(*, pdf_path, permit_paths, original_csv_dir, company="", product="", _prepared=None):
+def get_judgement_job(
+    *, pdf_path, permit_paths, original_csv_dir, company="", product="",
+    product_mapping_id="", _prepared=None
+):
     """Start once per full input identity, without blocking the Streamlit script."""
     if _prepared is None:
         details = resolve_domain_detail_profile(company, product)
-        permits = resolve_permits(permit_paths, company, product)
+        permits = resolve_permits(
+            permit_paths,
+            company,
+            product,
+            product_mapping_id=product_mapping_id,
+        )
         key = _artifact_key(Path(pdf_path), list(permits.paths), original_csv_dir,
-                            company, product, details.fingerprint, permits.fingerprint)
+                            company, product, details.fingerprint, permits.fingerprint,
+                            product_mapping_id)
         _prepared = (details, permits, key)
     key = _prepared[2]
     target = Path(pdf_path).resolve()
@@ -1314,6 +1328,7 @@ def get_judgement_job(*, pdf_path, permit_paths, original_csv_dir, company="", p
     return review_jobs.start(key, str(Path(pdf_path).resolve()), lambda progress:
         ensure_judgement_artifacts(pdf_path=pdf_path, permit_paths=permit_paths,
             original_csv_dir=original_csv_dir, company=company, product=product,
+            product_mapping_id=product_mapping_id,
             _background=True, _progress=progress, _prepared=_prepared,
             _retry_failed=retry_failed))
 
@@ -1325,6 +1340,7 @@ def ensure_judgement_artifacts(
     original_csv_dir: Path | None,
     company: str = "",
     product: str = "",
+    product_mapping_id: str = "",
     _background: bool = False,
     _progress=None,
     _prepared=None,
@@ -1347,9 +1363,15 @@ def ensure_judgement_artifacts(
     original_csv_dir = Path(original_csv_dir) if original_csv_dir else None
     company = str(company or "").strip()
     product = str(product or "").strip()
+    product_mapping_id = str(product_mapping_id or "").strip()
     if _prepared is None:
         detail_profile = resolve_domain_detail_profile(company, product)
-        permit_resolution = resolve_permits(permit_paths, company, product)
+        permit_resolution = resolve_permits(
+            permit_paths,
+            company,
+            product,
+            product_mapping_id=product_mapping_id,
+        )
     else:
         detail_profile, permit_resolution, _ = _prepared
     resolved_permit_paths = list(permit_resolution.paths)
@@ -1362,6 +1384,7 @@ def ensure_judgement_artifacts(
         product,
         detail_profile.fingerprint,
         permit_resolution.fingerprint,
+        product_mapping_id,
     )
     session_key = f"sp_direct_judgement_artifacts::{key}"
 
@@ -1374,6 +1397,7 @@ def ensure_judgement_artifacts(
     if not _background:
         job = get_judgement_job(pdf_path=pdf_path, permit_paths=permit_paths,
             original_csv_dir=original_csv_dir, company=company, product=product,
+            product_mapping_id=product_mapping_id,
             _prepared=(detail_profile, permit_resolution, key))
         if _defer_pending and not job.future.done():
             raise JudgementPending(job)
@@ -1397,7 +1421,8 @@ def ensure_judgement_artifacts(
     with artifact_process_lock(root_dir.parent / ".locks" / f"{key}.lock",
             on_wait=lambda: progress("다른 프로세스의 동일 문서 판정 완료 대기")) as waited:
         if key != _artifact_key(pdf_path, resolved_permit_paths, original_csv_dir,
-                company, product, detail_profile.fingerprint, permit_resolution.fingerprint):
+                company, product, detail_profile.fingerprint,
+                permit_resolution.fingerprint, product_mapping_id):
             raise JudgementCacheError(
                 "대기 중 입력 문서 또는 판정 규칙이 변경되어 이전 결과를 적용하지 않았습니다. "
                 "문서 목록에서 '검수 진행'을 눌러 다시 확인하세요."
@@ -1414,6 +1439,7 @@ def ensure_judgement_artifacts(
                 return _ensure_disk_artifacts(key=key, root_dir=root_dir, pdf_path=pdf_path,
                     resolved_permit_paths=resolved_permit_paths, original_csv_dir=original_csv_dir,
                     company=company, product=product, detail_profile=detail_profile,
+                    product_mapping_id=product_mapping_id,
                     permit_resolution=permit_resolution, progress=progress,
                     _retry_failed=_retry_failed and not waited)
         except ClovaServiceError as exc:
@@ -1480,7 +1506,7 @@ def _record_judgement_attempt(root_dir: Path, key: str, pdf_path: Path) -> None:
 
 
 def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
-        original_csv_dir, company, product, detail_profile, permit_resolution,
+        original_csv_dir, company, product, product_mapping_id, detail_profile, permit_resolution,
         progress, _retry_failed):
     """Caller must hold the artifact OS lock through publication/status writes."""
     _ensure_dir(root_dir)
@@ -1539,6 +1565,7 @@ def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
                 else None
             )
             artifacts["permit_fingerprint"] = permit_resolution.fingerprint
+            artifacts["product_mapping_id"] = product_mapping_id
             artifacts["permit_resolution_errors"] = list(permit_resolution.errors)
             artifacts["permit_extraction_diagnostics"] = list(
                 getattr(artifacts.get("after_result"), "metadata", {}).get(
@@ -1650,6 +1677,7 @@ def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
         ),
         "company": company,
         "product": product,
+        "product_mapping_id": product_mapping_id,
         "detail_fingerprint": detail_profile.fingerprint,
         "rule_fingerprint": policy_fingerprint(),
         "extraction_fingerprint": extraction_fingerprint(),
@@ -2319,6 +2347,9 @@ def render_final_judgement_page(
             original_csv_dir=Path(original_csv_dir) if original_csv_dir else None,
             company=str(getattr(selected_doc, "company", "") or ""),
             product=str(getattr(selected_doc, "product", "") or ""),
+            product_mapping_id=str(
+                getattr(selected_doc, "product_mapping_id", "") or ""
+            ),
             _defer_pending=True,
         )
     except JudgementPending as pending:

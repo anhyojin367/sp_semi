@@ -52,7 +52,11 @@ def test_status_requires_current_rules_permits_and_details(monkeypatch, tmp_path
     doc = SimpleNamespace(path=pdf, company="회사", product="제품")
     monkeypatch.setattr(app, "policy_fingerprint", lambda: "rules-new")
     monkeypatch.setattr(app, "_related_permit_files", lambda p: [])
-    monkeypatch.setattr(app, "resolve_submission_permits", lambda *a: SimpleNamespace(fingerprint="permit-new"))
+    monkeypatch.setattr(
+        app,
+        "resolve_submission_permits",
+        lambda *a, **kw: SimpleNamespace(fingerprint="permit-new"),
+    )
     monkeypatch.setattr(app, "resolve_domain_detail_profile", lambda *a: SimpleNamespace(fingerprint="detail-new"))
     entry = {"cache_version": app.JUDGEMENT_STATUS_CACHE_VERSION, "rule_fingerprint": "rules-new",
              "permit_fingerprint": "permit-new", "detail_fingerprint": "detail-new",
@@ -72,6 +76,64 @@ def test_identical_names_in_separate_submissions_have_distinct_cache_keys(tmp_pa
     a.parent.mkdir(); b.parent.mkdir()
     a.write_bytes(b"same"); b.write_bytes(b"same")
     assert bridge._artifact_key(a, [], None) != bridge._artifact_key(b, [], None)
+
+
+def test_artifact_key_changes_with_product_mapping_provenance(tmp_path):
+    pdf = tmp_path / "sp.pdf"
+    pdf.write_bytes(b"same submission")
+
+    legacy = bridge._artifact_key(
+        pdf, [], None, "동국바이오사이언스", "스카이코비원멀티주"
+    )
+    mapped = bridge._artifact_key(
+        pdf,
+        [],
+        None,
+        "동국바이오사이언스",
+        "스카이코비원멀티주",
+        product_mapping_id="dongkook_unknown_sky_m_to_sky_covione",
+    )
+
+    assert legacy != mapped
+
+
+def test_status_resolution_passes_product_mapping_provenance(monkeypatch, tmp_path):
+    pdf = tmp_path / "sp.pdf"
+    pdf.write_bytes(b"sample")
+    doc = SimpleNamespace(
+        path=pdf,
+        company="동국바이오사이언스",
+        product="스카이코비원멀티주",
+        product_mapping_id="dongkook_unknown_sky_m_to_sky_covione",
+    )
+    captured = []
+
+    def resolve(*args, **kwargs):
+        captured.append(kwargs)
+        return SimpleNamespace(fingerprint="permit-current")
+
+    monkeypatch.setattr(app, "policy_fingerprint", lambda: "rules-current")
+    monkeypatch.setattr(app, "_related_permit_files", lambda _path: [])
+    monkeypatch.setattr(app, "resolve_submission_permits", resolve)
+    monkeypatch.setattr(
+        app,
+        "resolve_domain_detail_profile",
+        lambda *_args: SimpleNamespace(fingerprint="detail-current"),
+    )
+    entry = {
+        "cache_version": app.JUDGEMENT_STATUS_CACHE_VERSION,
+        "rule_fingerprint": "rules-current",
+        "permit_fingerprint": "permit-current",
+        "detail_fingerprint": "detail-current",
+        "extraction_fingerprint": app.extraction_fingerprint(),
+    }
+
+    assert app._status_record_for_doc(
+        doc, {"documents": {app._pdf_status_key(pdf): entry}}
+    ) is entry
+    assert captured == [
+        {"product_mapping_id": "dongkook_unknown_sky_m_to_sky_covione"}
+    ]
 
 
 def test_api_failure_does_not_become_completed_from_nonempty_counts(monkeypatch, tmp_path):
@@ -166,7 +228,7 @@ def test_bridge_written_status_is_accepted_by_app_reader(monkeypatch, tmp_path):
     monkeypatch.setattr(
         app,
         "resolve_submission_permits",
-        lambda *_args: SimpleNamespace(fingerprint="permit-current"),
+        lambda *_args, **_kwargs: SimpleNamespace(fingerprint="permit-current"),
     )
     monkeypatch.setattr(
         app,
