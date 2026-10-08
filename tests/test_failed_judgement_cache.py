@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 import sp_judgement_bridge as bridge
+from sp_pdf_judger.clova_transport import ClovaServiceError
 
 
 def result(error="", calls=104, success=104):
@@ -56,7 +57,7 @@ def test_failed_disk_cache_is_reviewed_without_an_implicit_retry(monkeypatch,tmp
     monkeypatch.setattr(bridge.tempfile,'gettempdir',lambda:str(tmp_path))
     monkeypatch.setattr(bridge,'_artifact_key',lambda *a:'key')
     monkeypatch.setattr(bridge,'resolve_domain_detail_profile',lambda *a:SimpleNamespace(fingerprint='detail'))
-    monkeypatch.setattr(bridge,'resolve_permits',lambda *a:SimpleNamespace(paths=[],fingerprint='permit',policy=None,errors=[]))
+    monkeypatch.setattr(bridge,'resolve_permits',lambda *a,**kw:SimpleNamespace(paths=[],fingerprint='permit',policy=None,errors=[]))
     monkeypatch.setattr(bridge,'_attach_rule_regression_log',lambda *a:None)
     monkeypatch.setattr(bridge,'_remember_judgement_artifacts',lambda *a:None)
     def pipeline(**kwargs): pytest.fail('Opening saved failure must not call the API')
@@ -75,9 +76,26 @@ def test_status_index_does_not_label_runtime_failure_completed(monkeypatch,tmp_p
     saved=[];monkeypatch.setattr(bridge,'_write_status_index',saved.append)
     bridge._remember_judgement_artifacts({'pdf_path':pdf,'artifact_key':'key',
         'summary_before_path':tmp_path/'absent_before.csv','summary_after_path':tmp_path/'absent_after.csv',
+        'llm_execution_fingerprint':'llm-current',
         'after_result':result('Connection error.' if failed else '',202 if failed else 104,0 if failed else 104)})
     status=next(iter(saved[0]['documents'].values()))
     assert status['status']==('failed' if failed else 'completed')
+    assert status['llm_execution_fingerprint']=='llm-current'
+
+
+def test_service_failure_status_persists_execution_fingerprint(monkeypatch,tmp_path):
+    pdf=tmp_path/'sp.pdf';pdf.write_bytes(b'fixture')
+    root=tmp_path/'failure';root.mkdir()
+    saved=[];fingerprint='f'*64
+    monkeypatch.setattr(bridge,'llm_execution_fingerprint',lambda:fingerprint,raising=False)
+    monkeypatch.setattr(bridge,'_store_status_entry',lambda path,entry:saved.append((path,entry)))
+
+    bridge._remember_service_failure(
+        root,'artifact-key',pdf,ClovaServiceError('timeout'),
+        SimpleNamespace(fingerprint='permit'),SimpleNamespace(fingerprint='detail'))
+
+    assert saved[0][0]==pdf
+    assert saved[0][1]['llm_execution_fingerprint']==fingerprint
 
 
 def test_reviewing_failed_current_attempt_does_not_automatically_resubmit(monkeypatch,tmp_path):
@@ -86,7 +104,7 @@ def test_reviewing_failed_current_attempt_does_not_automatically_resubmit(monkey
     monkeypatch.setattr(bridge,'st',SimpleNamespace(session_state={'sp_direct_judgement_artifacts::key':failed}))
     monkeypatch.setattr(bridge,'_artifact_key',lambda *a:'key')
     monkeypatch.setattr(bridge,'resolve_domain_detail_profile',lambda *a:SimpleNamespace(fingerprint='detail'))
-    monkeypatch.setattr(bridge,'resolve_permits',lambda *a:SimpleNamespace(paths=[],fingerprint='permit',policy=None,errors=[]))
+    monkeypatch.setattr(bridge,'resolve_permits',lambda *a,**kw:SimpleNamespace(paths=[],fingerprint='permit',policy=None,errors=[]))
     monkeypatch.setattr(bridge,'_attach_rule_regression_log',lambda *a:None)
     monkeypatch.setattr(bridge,'_remember_judgement_artifacts',lambda *a:None)
     monkeypatch.setattr(bridge,'DocumentJudgePipeline',lambda **k:pytest.fail('Unrequested retry'))

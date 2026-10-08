@@ -139,6 +139,24 @@ def test_runtime_policy_flags_do_not_duplicate_raw_evidence_index() -> None:
     assert permit_index_config(runtime_only_changes) == permit_index_config(baseline)
 
 
+def test_mapped_and_legacy_submission_policy_share_identical_permit_index_key() -> None:
+    pdf_sha256 = "c" * 64
+    legacy = PermitPolicy(
+        "submission-linked", True, True, True, "auto", "legacy"
+    )
+    mapped = PermitPolicy(
+        "submission-linked", True, True, True, "auto", "deterministic_first"
+    )
+
+    assert build_permit_index_key(
+        pdf_sha256=pdf_sha256,
+        config=permit_index_config(legacy),
+    ) == build_permit_index_key(
+        pdf_sha256=pdf_sha256,
+        config=permit_index_config(mapped),
+    )
+
+
 def test_first_build_then_warm_load_round_trips_all_typed_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

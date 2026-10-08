@@ -24,6 +24,7 @@ from sp_document_models import InboxDocument, ReferenceDocument
 from sp_pdf_judger.domain_details import resolve_domain_detail_profile
 from sp_pdf_judger.policy_engine import policy_fingerprint
 from sp_pdf_judger.extraction_runtime import extraction_fingerprint
+from sp_pdf_judger.llm import llm_execution_fingerprint
 from sp_pdf_judger.permit_catalog import (
     DONGKOOK_UNKNOWN_SKY_M_MAPPING_ID,
     resolve_submission_permits,
@@ -1611,6 +1612,8 @@ def _status_record_for_doc(doc: InboxDocument, index: dict) -> dict | None:
     if exact.get("rule_fingerprint") != policy_fingerprint():
         return None
     if exact.get("extraction_fingerprint") != extraction_fingerprint():
+        return None
+    if exact.get("llm_execution_fingerprint") != llm_execution_fingerprint():
         return None
     current = resolve_submission_permits(
         _related_permit_files(doc.path),

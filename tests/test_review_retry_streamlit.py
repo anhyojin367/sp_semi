@@ -41,7 +41,7 @@ def test_existing_review_button_is_required_for_saved_failure_retry(monkeypatch,
     monkeypatch.setattr(bridge.tempfile, "gettempdir", lambda: str(tmp_path))
     monkeypatch.setattr(bridge, "_artifact_key", lambda *a: "key")
     monkeypatch.setattr(bridge, "resolve_domain_detail_profile", lambda *a: SimpleNamespace(fingerprint="d", sources=[]))
-    monkeypatch.setattr(bridge, "resolve_permits", lambda *a: SimpleNamespace(paths=[], fingerprint="p", policy=None, errors=[]))
+    monkeypatch.setattr(bridge, "resolve_permits", lambda *a, **kw: SimpleNamespace(paths=[], fingerprint="p", policy=None, errors=[]))
     monkeypatch.setattr(bridge, "_attach_rule_regression_log", lambda *a: None)
     monkeypatch.setattr(bridge, "_remember_judgement_artifacts", lambda *a: None)
     monkeypatch.setattr(bridge, "_write_summary_csv_from_result", lambda r, p: p.write_text("synthetic summary"))

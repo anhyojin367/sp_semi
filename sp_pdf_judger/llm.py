@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from pathlib import Path
 from typing import Literal, Optional, Sequence
@@ -21,6 +23,7 @@ from .config import (
 )
 from .utils import clean_text
 from .permit_llm_protocol import (
+    PERMIT_GROUP_BATCH_PROTOCOL_VERSION,
     GroundedGroupBatchResponse,
     GroundedGroupResponse,
     GroundedPermitResponse,
@@ -32,6 +35,51 @@ from .permit_llm_protocol import (
     repair_contract,
 )
 from .permit_group_batching import PermitGroupBatchRequest
+
+
+_PLACEHOLDER_CLOVA_API_KEYS = {"YOUR_CLOVA_API_KEY", "YOUR_API_KEY"}
+
+
+def _resolve_clova_execution_settings(
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+) -> tuple[str, str, str]:
+    """Resolve the live CLOVA settings without exposing them to cache metadata."""
+    # Streamlit may stay running while .env changes, so every new judgement
+    # resolves the files again with the same precedence as the client.
+    load_dotenv(Path(BASE_DIR) / ".env", override=True)
+    load_dotenv(override=True)
+
+    env_key = os.getenv("CLOVA_API_KEY") or CLOVA_API_KEY
+    env_model = os.getenv("CLOVA_MODEL") or DEFAULT_CLOVA_MODEL
+    env_base_url = os.getenv("CLOVA_BASE_URL") or CLOVA_BASE_URL
+
+    resolved_key = (api_key or env_key or "").strip()
+    if resolved_key in _PLACEHOLDER_CLOVA_API_KEYS:
+        resolved_key = ""
+    resolved_model = (model or env_model or "HCX-007").strip()
+    resolved_base_url = (env_base_url or "").strip()
+    return resolved_key, resolved_model, resolved_base_url
+
+
+def llm_execution_fingerprint() -> str:
+    """Return a non-secret identity for result-affecting CLOVA execution settings."""
+    api_key, model, base_url = _resolve_clova_execution_settings()
+    normalized_base_url = base_url.rstrip("/")
+    canonical = json.dumps(
+        {
+            "enabled": bool(api_key),
+            "model": model,
+            "base_url_sha256": hashlib.sha256(
+                normalized_base_url.encode("utf-8")
+            ).hexdigest(),
+            "protocol_version": PERMIT_GROUP_BATCH_PROTOCOL_VERSION,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class JudgeResponse(BaseModel):
@@ -63,20 +111,11 @@ class ClovaJudgeClient:
         model: Optional[str] = None,
         domain_detail_context: str | None = None,
     ) -> None:
-        # Streamlit이 이미 떠 있는 상태에서 .env를 바꿔도 새 판정 시점에는 다시 읽는다.
-        load_dotenv(Path(BASE_DIR) / ".env", override=True)
-        load_dotenv(override=True)
-
-        env_key = os.getenv("CLOVA_API_KEY") or CLOVA_API_KEY
-        env_model = os.getenv("CLOVA_MODEL") or DEFAULT_CLOVA_MODEL
-        env_base_url = os.getenv("CLOVA_BASE_URL") or CLOVA_BASE_URL
-
-        self.api_key = (api_key or env_key or "").strip()
-        self.model = (model or env_model or "HCX-007").strip()
-        self.base_url = env_base_url.strip()
+        self.api_key, self.model, self.base_url = _resolve_clova_execution_settings(
+            api_key=api_key,
+            model=model,
+        )
         self.max_completion_tokens = CLOVA_MAX_COMPLETION_TOKENS
-        if self.api_key in {"YOUR_CLOVA_API_KEY", "YOUR_API_KEY"}:
-            self.api_key = ""
         self.client = None
         self.enabled = False
         self.call_count = 0

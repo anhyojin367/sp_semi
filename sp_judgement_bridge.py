@@ -28,6 +28,7 @@ import streamlit.components.v1 as components
 from sp_pdf_judger.domain_details import resolve_domain_detail_profile
 from sp_pdf_judger.permit_catalog import resolve_submission_permits as resolve_permits
 from sp_pdf_judger.permit_index import permit_evaluation_fingerprint
+from sp_pdf_judger.llm import llm_execution_fingerprint
 from sp_pdf_judger.pipeline import DocumentJudgePipeline
 from sp_pdf_judger.clova_transport import ClovaServiceError, clova_request_context
 from sp_pdf_judger.permit_text_view import permit_view_for_result
@@ -189,7 +190,7 @@ def _artifact_key(
         f"{csv_sig}::"
         f"{company.strip()}::{product.strip()}::{product_mapping_id.strip()}::"
         f"{detail_fingerprint}::{permit_fingerprint}::{policy_fingerprint()}::"
-        f"{permit_evaluation_fingerprint()}"
+        f"{permit_evaluation_fingerprint()}::{llm_execution_fingerprint()}"
     )
 
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -616,6 +617,9 @@ def _remember_judgement_artifacts(artifacts: dict[str, Any]) -> None:
         "permit_fingerprint": str(artifacts.get("permit_fingerprint") or ""),
         "rule_fingerprint": str(artifacts.get("rule_fingerprint") or ""),
         "extraction_fingerprint": str(artifacts.get("extraction_fingerprint") or ""),
+        "llm_execution_fingerprint": str(
+            artifacts.get("llm_execution_fingerprint") or ""
+        ),
         "permit_resolution_errors": list(artifacts.get("permit_resolution_errors", []) or []),
         "permit_extraction_diagnostics": list(artifacts.get("permit_extraction_diagnostics", []) or []),
         "company": str(artifacts.get("company") or ""),
@@ -1474,6 +1478,7 @@ def _remember_service_failure(root_dir, key, pdf_path, error, permits, details):
         "summary_counts": {}, "service_failure": error.as_dict(),
         "rule_fingerprint": policy_fingerprint(),
         "extraction_fingerprint": extraction_fingerprint(),
+        "llm_execution_fingerprint": llm_execution_fingerprint(),
         "permit_fingerprint": permits.fingerprint,
         "detail_fingerprint": details.fingerprint,
     })
@@ -1681,6 +1686,7 @@ def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
         "detail_fingerprint": detail_profile.fingerprint,
         "rule_fingerprint": policy_fingerprint(),
         "extraction_fingerprint": extraction_fingerprint(),
+        "llm_execution_fingerprint": llm_execution_fingerprint(),
         "detail_sources": detail_profile.sources,
     }
 

@@ -27,7 +27,7 @@ def stage(setup, monkeypatch):
     (extract / "records.json").write_text("synthetic extraction")
     permit = setup.pdf.parent / "permit.pdf"
     permit.write_bytes(b"synthetic permit")
-    monkeypatch.setattr(bridge, "resolve_permits", lambda *a: SimpleNamespace(
+    monkeypatch.setattr(bridge, "resolve_permits", lambda *a, **kw: SimpleNamespace(
         paths=[permit], fingerprint="permit", policy=None, errors=[]))
     result = ProcessingResult(setup.pdf, preview,
         [ExtractedRecord(order_idx=1, test_name="test")],

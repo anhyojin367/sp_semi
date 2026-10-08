@@ -24,7 +24,7 @@ def main(folder, name, key, mode):
     bridge.tempfile.gettempdir = lambda: str(folder)
     bridge._artifact_key = lambda *a: key
     bridge.resolve_domain_detail_profile = lambda *a: SimpleNamespace(fingerprint="test", sources=[])
-    bridge.resolve_permits = lambda *a: SimpleNamespace(paths=[], fingerprint="test", policy=None, errors=[])
+    bridge.resolve_permits = lambda *a, **kw: SimpleNamespace(paths=[], fingerprint="test", policy=None, errors=[])
     bridge._attach_rule_regression_log = lambda *a: None
     bridge._remember_judgement_artifacts = lambda *a: None
     bridge._write_summary_csv_from_result = lambda r, p: p.write_text("synthetic summary", encoding="utf-8")

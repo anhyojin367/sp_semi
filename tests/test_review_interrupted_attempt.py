@@ -12,7 +12,7 @@ from test_review_retry_recovery import setup, outcome
 @pytest.mark.parametrize("phase", ["constructor", "run", "permit", "summary", "publication"])
 def test_interruption_cannot_restart_on_fresh_request(setup, monkeypatch, phase):
     if phase == "permit":
-        monkeypatch.setattr(bridge, "resolve_permits", lambda *a: SimpleNamespace(
+        monkeypatch.setattr(bridge, "resolve_permits", lambda *a, **kw: SimpleNamespace(
             paths=[setup.pdf], fingerprint="permit", policy=None, errors=[]))
     class Pipeline:
         def __init__(self, **kw):

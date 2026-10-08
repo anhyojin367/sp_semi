@@ -6,6 +6,88 @@ import pytest
 
 import sp_app as app
 import sp_judgement_bridge as bridge
+import sp_pdf_judger.llm as llm_module
+
+
+def _configure_clova_execution(
+    monkeypatch,
+    *,
+    api_key="",
+    model="HCX-007",
+    base_url="https://clova.example.test/v1",
+):
+    monkeypatch.setattr(llm_module, "load_dotenv", lambda *args, **kwargs: False)
+    monkeypatch.setattr(llm_module, "CLOVA_API_KEY", "")
+    monkeypatch.setattr(llm_module, "DEFAULT_CLOVA_MODEL", "HCX-007")
+    monkeypatch.setattr(llm_module, "CLOVA_BASE_URL", "https://fallback.example.test/v1")
+    if api_key:
+        monkeypatch.setenv("CLOVA_API_KEY", api_key)
+    else:
+        monkeypatch.delenv("CLOVA_API_KEY", raising=False)
+    monkeypatch.setenv("CLOVA_MODEL", model)
+    monkeypatch.setenv("CLOVA_BASE_URL", base_url)
+
+
+def test_llm_execution_fingerprint_changes_for_enabled_model_endpoint_or_protocol(monkeypatch):
+    _configure_clova_execution(monkeypatch, api_key="enabled-key")
+    monkeypatch.setattr(
+        llm_module,
+        "PERMIT_GROUP_BATCH_PROTOCOL_VERSION",
+        "permit-group-batch-v1",
+        raising=False,
+    )
+    baseline = llm_module.llm_execution_fingerprint()
+
+    monkeypatch.delenv("CLOVA_API_KEY")
+    assert llm_module.llm_execution_fingerprint() != baseline
+
+    monkeypatch.setenv("CLOVA_API_KEY", "enabled-key")
+    monkeypatch.setenv("CLOVA_MODEL", "HCX-009")
+    assert llm_module.llm_execution_fingerprint() != baseline
+
+    monkeypatch.setenv("CLOVA_MODEL", "HCX-007")
+    monkeypatch.setenv("CLOVA_BASE_URL", "https://other-clova.example.test/v1")
+    assert llm_module.llm_execution_fingerprint() != baseline
+
+    monkeypatch.setenv("CLOVA_BASE_URL", "https://clova.example.test/v1")
+    monkeypatch.setattr(
+        llm_module,
+        "PERMIT_GROUP_BATCH_PROTOCOL_VERSION",
+        "permit-group-batch-v2",
+    )
+    assert llm_module.llm_execution_fingerprint() != baseline
+
+
+def test_llm_execution_fingerprint_ignores_api_key_value_and_never_exposes_secret_or_url(monkeypatch):
+    endpoint = "https://private-clova.example.test/secret-path"
+    first_secret = "first-secret-api-key"
+    second_secret = "second-secret-api-key"
+    _configure_clova_execution(
+        monkeypatch,
+        api_key=first_secret,
+        base_url=endpoint,
+    )
+    first = llm_module.llm_execution_fingerprint()
+    monkeypatch.setenv("CLOVA_API_KEY", second_secret)
+    second = llm_module.llm_execution_fingerprint()
+
+    assert first == second
+    assert len(first) == 64
+    assert all(character in "0123456789abcdef" for character in first)
+    assert first_secret not in first
+    assert second_secret not in first
+    assert endpoint not in first
+
+    monkeypatch.delenv("CLOVA_API_KEY")
+    disabled = llm_module.llm_execution_fingerprint()
+    monkeypatch.setenv("CLOVA_API_KEY", "YOUR_API_KEY")
+    assert llm_module.llm_execution_fingerprint() == disabled
+
+    monkeypatch.setenv("CLOVA_API_KEY", "enabled-key")
+    monkeypatch.setenv("CLOVA_BASE_URL", endpoint)
+    normalized = llm_module.llm_execution_fingerprint()
+    monkeypatch.setenv("CLOVA_BASE_URL", f"  {endpoint}/  ")
+    assert llm_module.llm_execution_fingerprint() == normalized
 
 
 def test_topbar_exposes_release_marker_without_changing_visible_title(monkeypatch):
@@ -58,12 +140,15 @@ def test_status_requires_current_rules_permits_and_details(monkeypatch, tmp_path
         lambda *a, **kw: SimpleNamespace(fingerprint="permit-new"),
     )
     monkeypatch.setattr(app, "resolve_domain_detail_profile", lambda *a: SimpleNamespace(fingerprint="detail-new"))
+    monkeypatch.setattr(app, "llm_execution_fingerprint", lambda: "llm-new", raising=False)
     entry = {"cache_version": app.JUDGEMENT_STATUS_CACHE_VERSION, "rule_fingerprint": "rules-new",
              "permit_fingerprint": "permit-new", "detail_fingerprint": "detail-new",
-             "extraction_fingerprint": app.extraction_fingerprint()}
+             "extraction_fingerprint": app.extraction_fingerprint(),
+             "llm_execution_fingerprint": "llm-new"}
     index = {"documents": {app._pdf_status_key(pdf): entry}}
     assert app._status_record_for_doc(doc, index) is entry
-    for field in ("rule_fingerprint", "permit_fingerprint", "detail_fingerprint", "extraction_fingerprint"):
+    for field in ("rule_fingerprint", "permit_fingerprint", "detail_fingerprint", "extraction_fingerprint",
+                  "llm_execution_fingerprint"):
         original = entry[field]
         entry[field] = "old"
         assert app._status_record_for_doc(doc, index) is None
@@ -97,6 +182,71 @@ def test_artifact_key_changes_with_product_mapping_provenance(tmp_path):
     assert legacy != mapped
 
 
+def test_artifact_key_changes_for_mapping_or_llm_execution_but_not_secret_rotation(monkeypatch, tmp_path):
+    pdf = tmp_path / "sp.pdf"
+    pdf.write_bytes(b"same submission")
+    _configure_clova_execution(monkeypatch, api_key="first-secret")
+
+    baseline = bridge._artifact_key(
+        pdf, [], None, "동국바이오사이언스", "스카이코비원멀티주"
+    )
+    monkeypatch.setenv("CLOVA_API_KEY", "rotated-secret")
+    assert bridge._artifact_key(
+        pdf, [], None, "동국바이오사이언스", "스카이코비원멀티주"
+    ) == baseline
+
+    assert bridge._artifact_key(
+        pdf,
+        [],
+        None,
+        "동국바이오사이언스",
+        "스카이코비원멀티주",
+        product_mapping_id="dongkook_unknown_sky_m_to_sky_covione",
+    ) != baseline
+
+    monkeypatch.setenv("CLOVA_MODEL", "HCX-009")
+    assert bridge._artifact_key(
+        pdf, [], None, "동국바이오사이언스", "스카이코비원멀티주"
+    ) != baseline
+
+
+def test_offline_artifact_and_status_are_rejected_after_clova_becomes_enabled(monkeypatch, tmp_path):
+    pdf = tmp_path / "sp.pdf"
+    pdf.write_bytes(b"same submission")
+    _configure_clova_execution(monkeypatch, api_key="")
+    offline_fingerprint = llm_module.llm_execution_fingerprint()
+    offline_key = bridge._artifact_key(pdf, [], None, "회사", "제품")
+    entry = {
+        "cache_version": app.JUDGEMENT_STATUS_CACHE_VERSION,
+        "rule_fingerprint": "rules-current",
+        "permit_fingerprint": "permit-current",
+        "detail_fingerprint": "detail-current",
+        "extraction_fingerprint": app.extraction_fingerprint(),
+        "llm_execution_fingerprint": offline_fingerprint,
+    }
+
+    monkeypatch.setenv("CLOVA_API_KEY", "now-enabled")
+    monkeypatch.setattr(app, "llm_execution_fingerprint", llm_module.llm_execution_fingerprint, raising=False)
+    monkeypatch.setattr(app, "policy_fingerprint", lambda: "rules-current")
+    monkeypatch.setattr(app, "_related_permit_files", lambda _path: [])
+    monkeypatch.setattr(
+        app,
+        "resolve_submission_permits",
+        lambda *_args, **_kwargs: SimpleNamespace(fingerprint="permit-current"),
+    )
+    monkeypatch.setattr(
+        app,
+        "resolve_domain_detail_profile",
+        lambda *_args: SimpleNamespace(fingerprint="detail-current"),
+    )
+
+    assert bridge._artifact_key(pdf, [], None, "회사", "제품") != offline_key
+    doc = SimpleNamespace(path=pdf, company="회사", product="제품")
+    assert app._status_record_for_doc(
+        doc, {"documents": {app._pdf_status_key(pdf): entry}}
+    ) is None
+
+
 def test_status_resolution_passes_product_mapping_provenance(monkeypatch, tmp_path):
     pdf = tmp_path / "sp.pdf"
     pdf.write_bytes(b"sample")
@@ -120,12 +270,14 @@ def test_status_resolution_passes_product_mapping_provenance(monkeypatch, tmp_pa
         "resolve_domain_detail_profile",
         lambda *_args: SimpleNamespace(fingerprint="detail-current"),
     )
+    monkeypatch.setattr(app, "llm_execution_fingerprint", lambda: "llm-current", raising=False)
     entry = {
         "cache_version": app.JUDGEMENT_STATUS_CACHE_VERSION,
         "rule_fingerprint": "rules-current",
         "permit_fingerprint": "permit-current",
         "detail_fingerprint": "detail-current",
         "extraction_fingerprint": app.extraction_fingerprint(),
+        "llm_execution_fingerprint": "llm-current",
     }
 
     assert app._status_record_for_doc(
@@ -205,6 +357,7 @@ def test_bridge_written_status_is_accepted_by_app_reader(monkeypatch, tmp_path):
     status_index = status_dir / "status_index.json"
     monkeypatch.setattr(bridge, "JUDGEMENT_STATUS_DIR", status_dir)
     monkeypatch.setattr(bridge, "JUDGEMENT_STATUS_INDEX", status_index)
+    monkeypatch.setattr(bridge, "llm_execution_fingerprint", lambda: "llm-current", raising=False)
 
     pdf = tmp_path / "sp.pdf"
     pdf.write_bytes(b"sample")
@@ -217,6 +370,7 @@ def test_bridge_written_status_is_accepted_by_app_reader(monkeypatch, tmp_path):
         "permit_fingerprint": "permit-current",
         "detail_fingerprint": "detail-current",
         "extraction_fingerprint": bridge.extraction_fingerprint(),
+        "llm_execution_fingerprint": "llm-current",
         "company": "회사",
         "product": "제품",
     })
@@ -235,6 +389,7 @@ def test_bridge_written_status_is_accepted_by_app_reader(monkeypatch, tmp_path):
         "resolve_domain_detail_profile",
         lambda *_args: SimpleNamespace(fingerprint="detail-current"),
     )
+    monkeypatch.setattr(app, "llm_execution_fingerprint", lambda: "llm-current", raising=False)
 
     entry = app._status_record_for_doc(doc, index)
 

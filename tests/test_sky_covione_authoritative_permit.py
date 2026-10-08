@@ -8,6 +8,7 @@ import pytest
 
 import sp_judgement_bridge as judgement_bridge
 import sp_pdf_judger.pipeline as pipeline_module
+import sp_pdf_judger.llm as llm_module
 from sp_pdf_judger.config import FAIL_LABEL, HOLD_LABEL, PASS_LABEL
 from sp_pdf_judger.judgement import JudgeEngine
 from sp_pdf_judger.llm import ClovaJudgeClient, JudgeResponse
@@ -243,6 +244,64 @@ def test_bridge_resolves_once_and_reuses_one_resolution_for_before_and_after(mon
     assert artifacts["permit_policy_id"] == "sky"
     assert artifacts["product_mapping_id"] == "dongkook_unknown_sky_m_to_sky_covione"
     assert artifacts["permit_resolution_errors"] == ["catalog diagnostic"]
+
+
+def test_completed_artifact_metadata_contains_only_safe_execution_fingerprint(monkeypatch, tmp_path):
+    pdf_path = tmp_path / "source.pdf"
+    pdf_path.write_bytes(b"source")
+    secret = "never-persist-this-api-key"
+    endpoint = "https://private-clova.example.test/secret-path"
+    monkeypatch.setattr(llm_module, "load_dotenv", lambda *args, **kwargs: False)
+    monkeypatch.setattr(llm_module, "CLOVA_API_KEY", "")
+    monkeypatch.setenv("CLOVA_API_KEY", secret)
+    monkeypatch.setenv("CLOVA_MODEL", "HCX-007")
+    monkeypatch.setenv("CLOVA_BASE_URL", endpoint)
+    monkeypatch.setattr(judgement_bridge.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(judgement_bridge, "JUDGEMENT_STATUS_DIR", tmp_path / "status")
+    monkeypatch.setattr(
+        judgement_bridge,
+        "JUDGEMENT_STATUS_INDEX",
+        tmp_path / "status" / "status_index.json",
+    )
+    monkeypatch.setattr(
+        judgement_bridge,
+        "resolve_permits",
+        lambda *_args, **_kwargs: ResolvedPermit(None, (), "no-permit", ()),
+    )
+    monkeypatch.setattr(
+        judgement_bridge,
+        "resolve_domain_detail_profile",
+        lambda *_args: SimpleNamespace(fingerprint="detail", sources=[]),
+    )
+
+    class Pipeline:
+        def __init__(self, **_kwargs):
+            pass
+
+        def run(self, _pdf_path, **_kwargs):
+            return SimpleNamespace(extracted_records=[], metadata={})
+
+    monkeypatch.setattr(judgement_bridge, "DocumentJudgePipeline", Pipeline)
+    monkeypatch.setattr(judgement_bridge, "_write_summary_csv_from_result", lambda *_args: None)
+    monkeypatch.setattr(judgement_bridge, "_attach_rule_regression_log", lambda artifacts: artifacts)
+
+    artifacts = judgement_bridge.ensure_judgement_artifacts(
+        pdf_path=pdf_path,
+        permit_paths=[],
+        original_csv_dir=None,
+        company="회사",
+        product="제품",
+        _background=True,
+    )
+    fingerprint = llm_module.llm_execution_fingerprint()
+    status = judgement_bridge._read_status_index()["documents"]
+    status_entry = next(iter(status.values()))
+    serialized = repr({"artifacts": artifacts, "status": status_entry})
+
+    assert artifacts["llm_execution_fingerprint"] == fingerprint
+    assert status_entry["llm_execution_fingerprint"] == fingerprint
+    assert secret not in serialized
+    assert endpoint not in serialized
 
 
 @pytest.mark.parametrize("problem", ["missing", "sha256 mismatch"])
