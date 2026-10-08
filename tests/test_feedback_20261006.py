@@ -238,3 +238,33 @@ def test_guard_without_matching_permit_provenance_keeps_raw_basis(corpus_view, a
     markup = _render_reason_box(ev, permit_view=guarded_view)
     assert "10⁶ cells/mL" not in markup and "적용 허가서 기준" not in markup
     assert html.escape(raw) in markup and asdict(ev) == before
+
+
+def test_guarded_permit_provenance_uses_exact_record_position(corpus_view):
+    _view, _store, meta = corpus_view
+    changed = {**deepcopy(meta), "policy_test_guard_audit": [{
+        "order_idx": 24,
+        "record_position": 1,
+        "previous_source": "permit_pdf_llm_authoritative",
+    }]}
+    guarded_view = permit_view_for_result(SimpleNamespace(metadata=changed))
+    matched = Evaluation(order_idx=24, record_position=1, source="md_policy_guard")
+    sibling = Evaluation(order_idx=24, record_position=2, source="md_policy_guard")
+
+    assert guarded_view.has_permit_basis(matched)
+    assert not guarded_view.has_permit_basis(sibling)
+
+
+def test_runtime_permit_paths_preserve_typography_after_metadata_sanitizing(corpus_view):
+    original_view, _store, meta = corpus_view
+    runtime_paths = tuple(Path(path) for path in meta["permit_paths"])
+    changed = deepcopy(meta)
+    changed["permit_paths"] = [path.name for path in runtime_paths]
+
+    restored = permit_view_for_result(SimpleNamespace(
+        metadata=changed,
+        runtime_permit_paths=runtime_paths,
+    ))
+
+    assert original_view.line_edits
+    assert restored.line_edits == original_view.line_edits

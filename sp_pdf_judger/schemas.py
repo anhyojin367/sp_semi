@@ -78,6 +78,16 @@ class Evaluation:
     raw_text: str = ""
     comparison_completed: bool = False
     lot_judgements: list[dict[str, Any]] = field(default_factory=list)
+    # Additive grouped-permit audit.  Submitted display values above remain the
+    # source of truth for the UI and exports.
+    permit_group_id: Optional[str] = None
+    permit_group_path: Optional[str] = None
+    permit_batch: Optional[str] = None
+    permit_group_evidence: Optional[dict[str, Any]] = None
+    # Stable identity of the source record within the submitted record list.
+    # ``order_idx`` is retained for legacy callers, but is not guaranteed to
+    # be unique when one extracted row fans out into multiple records.
+    record_position: Optional[int] = None
 
 
 @dataclass
@@ -127,3 +137,14 @@ class ProcessingResult:
     manufacturing_summary_status: Optional[str] = None
     manufacturing_summary_reason: Optional[str] = None
     manufacturing_summary_page_numbers: list[int] = field(default_factory=list)
+    # Runtime-only workspace handles keep the UI functional without exposing
+    # absolute local paths in deterministic-target metadata.
+    runtime_extract_dir: Optional[Path] = field(
+        default=None, repr=False, compare=False
+    )
+    runtime_workspace: Optional[Path] = field(
+        default=None, repr=False, compare=False
+    )
+    runtime_permit_paths: tuple[Path, ...] = field(
+        default_factory=tuple, repr=False, compare=False
+    )

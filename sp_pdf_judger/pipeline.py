@@ -8,7 +8,7 @@ import hashlib
 import re
 import tempfile
 from dataclasses import asdict
-from dataclasses import fields
+from dataclasses import fields, replace
 from datetime import date
 from pathlib import Path
 import fitz
@@ -20,6 +20,7 @@ from .hierarchy import build_document_tree
 from .judgement import JudgeEngine
 from .llm import ClovaJudgeClient
 from .permit_catalog import ResolvedPermit, permit_hash_map, resolve_permits
+from .permit_grouping import build_permit_groups
 from .permit_pdf_store import PermitPdfStore
 from .preview import render_first_page
 from .rag import UcumRagStore
@@ -422,7 +423,8 @@ def _apply_general_test_method_rules(evaluations: list[Evaluation]) -> dict:
     for ev in evaluations:
         if clean_text(getattr(ev, "record_type", "")) != "test":
             continue
-        if clean_text(getattr(ev, "source", "")) in {"general_test_method_rule", "permit_pdf_llm_authoritative", "extraction_quality"}:
+        evaluation_source = clean_text(getattr(ev, "source", ""))
+        if evaluation_source in {"general_test_method_rule", "permit_pdf_llm_authoritative", "extraction_quality"} or evaluation_source.startswith("permit_group_"):
             continue
 
         text = _join_eval_text(ev)
@@ -617,6 +619,396 @@ def _permit_chunk_count_for_path(store: PermitPdfStore, path: Path) -> int:
     return sum(chunk.source_file == path.name for chunk in store.chunks)
 
 
+def _deterministic_first_enabled(pipeline: "DocumentJudgePipeline") -> bool:
+    policy = getattr(pipeline.judge_engine, "permit_policy", None)
+    return bool(
+        getattr(pipeline, "permit_enabled", False)
+        and policy is not None
+        and getattr(policy, "evaluation_mode", "legacy") == "deterministic_first"
+    )
+
+
+def _member_fact_ids(group, record_position: int) -> tuple[str, ...]:
+    marker = re.compile(rf":position:{record_position}(?::|$)")
+    return tuple(
+        fact.fact_id
+        for fact in group.facts
+        if marker.search(clean_text(fact.row_ref))
+    )
+
+
+def _group_evaluation(
+    *,
+    record,
+    normalized_record,
+    group,
+    verdict,
+    primary_evaluation: Evaluation,
+    record_position: int,
+    result_alias: dict | None,
+) -> Evaluation:
+    member_fact_ids = set(_member_fact_ids(group, record_position))
+    used_member_facts = tuple(
+        fact_id for fact_id in verdict.fact_ids if fact_id in member_fact_ids
+    )
+    title = (
+        clean_text(record.test_name)
+        or clean_text(record.section_title)
+        or (clean_text(record.raw_text).split("\n")[0] if clean_text(record.raw_text) else "")
+        or "항목"
+    )
+    reason = verdict.reason
+    if result_alias:
+        reason += (
+            f"\nMD 결과 표기 사전: '{record.result}' → "
+            f"'{normalized_record.result}' ({result_alias['reason']})"
+        )
+    lot_judgements = [
+        {
+            **row,
+            "status": verdict.status,
+            "reason": verdict.reason,
+            "source": verdict.source,
+        }
+        for row in primary_evaluation.lot_judgements
+    ]
+    return Evaluation(
+        order_idx=record.order_idx,
+        record_type=record.record_type,
+        section_number=record.section_number,
+        section_title=record.section_title,
+        test_name=title,
+        content_label=record.content_label,
+        content=record.content,
+        criteria=record.criteria,
+        result=record.result,
+        method=record.method,
+        test_date=record.test_date,
+        test_period=record.test_period,
+        remarks=record.remarks,
+        final_status=verdict.status,
+        reason=reason,
+        page_start=record.page_start,
+        page_end=record.page_end,
+        normalized_criteria=None,
+        normalized_result=clean_text(normalized_record.result),
+        comparator="permit_group",
+        confidence="normal",
+        source=verdict.source,
+        raw_text=record.raw_text or "",
+        comparison_completed=verdict.status != HOLD_LABEL,
+        lot_judgements=lot_judgements,
+        permit_group_id=group.group_id,
+        permit_group_path=verdict.gate_path,
+        permit_batch=group.batch,
+        permit_group_evidence={
+            "condition_ids": list(verdict.condition_ids),
+            "fact_ids": list(used_member_facts),
+            "evidence_ids": list(verdict.evidence_ids),
+        },
+        record_position=record_position,
+    )
+
+
+def _primary_not_found_evaluation(
+    *,
+    record,
+    normalized_record,
+    primary_evaluation: Evaluation,
+    group,
+    record_position: int,
+    result_alias: dict | None,
+) -> Evaluation:
+    reason = primary_evaluation.reason or ""
+    if result_alias:
+        reason += (
+            f"\nMD 결과 표기 사전: '{record.result}' → "
+            f"'{normalized_record.result}' ({result_alias['reason']})"
+        )
+    return replace(
+        primary_evaluation,
+        order_idx=record.order_idx,
+        record_type=record.record_type,
+        section_number=record.section_number,
+        section_title=record.section_title,
+        test_name=(
+            clean_text(record.test_name)
+            or clean_text(record.section_title)
+            or primary_evaluation.test_name
+            or "항목"
+        ),
+        content_label=record.content_label,
+        content=record.content,
+        criteria=record.criteria,
+        result=record.result,
+        method=record.method,
+        test_date=record.test_date,
+        test_period=record.test_period,
+        remarks=record.remarks,
+        reason=reason,
+        page_start=record.page_start,
+        page_end=record.page_end,
+        raw_text=record.raw_text or "",
+        lot_judgements=list(primary_evaluation.lot_judgements),
+        permit_group_id=group.group_id,
+        permit_group_path="primary_fallback",
+        permit_batch=group.batch,
+        permit_group_evidence={
+            "condition_ids": [],
+            "fact_ids": [],
+            "evidence_ids": [],
+            "reason_code": "permit_candidate_not_found_primary",
+        },
+        record_position=record_position,
+    )
+
+
+def _judge_deterministic_first_tests(
+    *,
+    pipeline: "DocumentJudgePipeline",
+    records,
+    rule_book,
+    rule_product: str,
+    unit_normalizations: list[dict],
+    progress,
+) -> tuple[list[Evaluation], list[dict], dict]:
+    grouping_records = list(records)
+    test_positions = [
+        position
+        for position, record in enumerate(records)
+        if clean_text(getattr(record, "record_type", "")) == "test"
+    ]
+    test_position_set = set(test_positions)
+    aliases_by_position: dict[int, dict] = {}
+    primary_by_position: dict[int, Evaluation] = {}
+    result_normalizations: list[dict] = []
+    for test_index, position in enumerate(test_positions, 1):
+        record = records[position]
+        progress(
+            f"시험 {test_index}/{len(test_positions)} · "
+            f"{record.section_title or ''} · {record.test_name or ''}"
+        )
+        audit_start = len(unit_normalizations)
+        normalized = normalize_record_units(
+            record,
+            rule_book,
+            rule_product,
+            audit=unit_normalizations,
+        )
+        for entry in unit_normalizations[audit_start:]:
+            entry["record_position"] = position
+        normalized, result_alias = normalize_record_result(
+            normalized, rule_book, rule_product
+        )
+        grouping_records[position] = normalized
+        primary_by_position[position] = pipeline.judge_engine.judge_record_primary(
+            normalized
+        )
+        if result_alias:
+            aliases_by_position[position] = result_alias
+            result_normalizations.append(result_alias)
+
+    groups, grouping_audit = build_permit_groups(
+        grouping_records,
+        pipeline.permit_store,
+    )
+    conditions_by_evidence_id: dict[str, list] = {}
+    for condition in getattr(pipeline.permit_store, "conditions", ()):
+        conditions_by_evidence_id.setdefault(condition.evidence_id, []).append(condition)
+    condition_lookup = {
+        evidence_id: tuple(conditions)
+        for evidence_id, conditions in conditions_by_evidence_id.items()
+    }
+
+    calls_before = int(getattr(pipeline.llm_client, "call_count", 0) or 0)
+    evaluations_by_position: dict[int, Evaluation] = {}
+    group_audit: list[dict] = []
+    path_counts = {
+        "deterministic": 0,
+        "ambiguous_llm": 0,
+        "hold_without_llm": 0,
+    }
+    for group, source_audit in zip(groups, grouping_audit):
+        record_positions = tuple(
+            group.record_positions
+            or tuple(source_audit.get("record_positions", ()))
+        )
+        preflight_reason = pipeline.judge_engine.permit_group_preflight_reason()
+        if (
+            not group.candidate_evidence_ids
+            and group.blocker_code is None
+            and preflight_reason is None
+        ):
+            path_counts["primary_fallback"] = (
+                path_counts.get("primary_fallback", 0) + 1
+            )
+            primary_status = (
+                primary_by_position[record_positions[0]].final_status
+                if record_positions
+                and record_positions[0] in primary_by_position
+                else HOLD_LABEL
+            )
+            primary_source = (
+                primary_by_position[record_positions[0]].source
+                if record_positions
+                and record_positions[0] in primary_by_position
+                else "permit_group_hold"
+            )
+            group_audit.append({
+                "group_id": group.group_id,
+                "record_positions": list(record_positions),
+                "status": primary_status,
+                "path": "primary_fallback",
+                "source": primary_source,
+                "condition_ids": [],
+                "fact_ids": [],
+                "evidence_ids": [],
+                "reason_code": "permit_candidate_not_found_primary",
+            })
+            for position in record_positions:
+                if (
+                    not isinstance(position, int)
+                    or position < 0
+                    or position >= len(records)
+                    or position not in test_position_set
+                    or position in evaluations_by_position
+                ):
+                    continue
+                evaluations_by_position[position] = _primary_not_found_evaluation(
+                    record=records[position],
+                    normalized_record=grouping_records[position],
+                    primary_evaluation=primary_by_position[position],
+                    group=group,
+                    record_position=position,
+                    result_alias=aliases_by_position.get(position),
+                )
+            continue
+        verdict = pipeline.judge_engine.judge_permit_group(
+            group,
+            condition_lookup,
+        )
+        path_counts[verdict.gate_path] += 1
+        group_audit.append({
+            "group_id": group.group_id,
+            "record_positions": list(record_positions),
+            "status": verdict.status,
+            "path": verdict.gate_path,
+            "source": verdict.source,
+            "condition_ids": list(verdict.condition_ids),
+            "fact_ids": list(verdict.fact_ids),
+            "evidence_ids": list(verdict.evidence_ids),
+        })
+        for position in record_positions:
+            if (
+                not isinstance(position, int)
+                or position < 0
+                or position >= len(records)
+                or position not in test_position_set
+                or position in evaluations_by_position
+            ):
+                continue
+            evaluations_by_position[position] = _group_evaluation(
+                record=records[position],
+                normalized_record=grouping_records[position],
+                group=group,
+                verdict=verdict,
+                primary_evaluation=primary_by_position[position],
+                record_position=position,
+                result_alias=aliases_by_position.get(position),
+            )
+
+    # The grouping layer is expected to cover every test exactly once.  Close a
+    # violated internal invariant to HOLD rather than dropping a displayed row.
+    for position in test_positions:
+        if position in evaluations_by_position:
+            continue
+        record = records[position]
+        evaluations_by_position[position] = Evaluation(
+            order_idx=record.order_idx,
+            record_type=record.record_type,
+            section_number=record.section_number,
+            section_title=record.section_title,
+            test_name=clean_text(record.test_name) or clean_text(record.section_title) or "항목",
+            content_label=record.content_label,
+            content=record.content,
+            criteria=record.criteria,
+            result=record.result,
+            method=record.method,
+            test_date=record.test_date,
+            test_period=record.test_period,
+            remarks=record.remarks,
+            final_status=HOLD_LABEL,
+            reason="허가서 그룹과 원본 시험 행의 연결을 확인할 수 없어 검수보류입니다.",
+            page_start=record.page_start,
+            page_end=record.page_end,
+            source="permit_group_hold",
+            raw_text=record.raw_text or "",
+            comparison_completed=False,
+            permit_group_path="hold_without_llm",
+            record_position=position,
+        )
+        path_counts["hold_without_llm"] += 1
+
+    calls_after = int(getattr(pipeline.llm_client, "call_count", 0) or 0)
+    provider_calls = max(0, calls_after - calls_before)
+    metadata = {
+        "permit_evaluation_mode": "deterministic_first",
+        "permit_group_raw_test_count": len(test_positions),
+        "permit_group_count": len(groups),
+        "permit_group_path_counts": path_counts,
+        "permit_group_provider_calls": provider_calls,
+        "permit_group_estimated_saved_calls": max(0, len(test_positions) - provider_calls),
+        "permit_group_audit": group_audit,
+    }
+    return (
+        [evaluations_by_position[position] for position in test_positions],
+        result_normalizations,
+        metadata,
+    )
+
+
+def _safe_group_provider_audit(items) -> list[dict]:
+    safe: list[dict] = []
+    for item in items or ():
+        if not isinstance(item, dict) or not clean_text(item.get("group_id")):
+            continue
+        row = {
+            "group_id": clean_text(item.get("group_id")),
+            "event": clean_text(item.get("event")) or "group_event",
+        }
+        if clean_text(item.get("error_type")):
+            row["error_type"] = clean_text(item.get("error_type"))
+        safe.append(row)
+    return safe
+
+
+def _safe_group_last_error(value) -> str:
+    return "permit_group_request_failed" if clean_text(value) else ""
+
+
+def _sanitize_target_metadata(value):
+    """Remove absolute local paths recursively from target-policy metadata."""
+    if isinstance(value, Path):
+        return value.name
+    if isinstance(value, dict):
+        return {
+            key: _sanitize_target_metadata(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_target_metadata(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_target_metadata(item) for item in value)
+    if isinstance(value, str):
+        try:
+            path = Path(value)
+            if path.is_absolute():
+                return path.name
+        except (OSError, ValueError):
+            pass
+    return value
+
+
 class DocumentJudgePipeline:
     def __init__(
         self,
@@ -716,9 +1108,20 @@ class DocumentJudgePipeline:
             preview_path = work_dir / "page1.png"
             render_first_page(pdf_path, preview_path)
 
+        static_metadata = (
+            getattr(static_result, "metadata", {})
+            if static_result is not None
+            else {}
+        )
+        if not isinstance(static_metadata, dict):
+            static_metadata = {}
         reused_extract_dir = (
-            static_result.metadata.get("extract_dir")
-            if extracted_records is not None and static_result is not None else None
+            (
+                getattr(static_result, "runtime_extract_dir", None)
+                or static_metadata.get("extract_dir")
+            )
+            if extracted_records is not None and static_result is not None
+            else None
         )
         extract_dir = Path(reused_extract_dir) if reused_extract_dir else ensure_dir(work_dir / "extract")
 
@@ -760,23 +1163,44 @@ class DocumentJudgePipeline:
         result_normalizations = []
         unit_normalizations = []
         priority_general_applied: list[dict] = []
-        for test_index, record in enumerate(test_records, 1):
-            progress(f"시험 {test_index}/{len(test_records)} · {record.section_title or ''} · {record.test_name or ''}")
-            priority_eval, priority_meta = _general_method_priority_evaluation(record)
-            authoritative = bool(self.judge_engine.permit_policy and self.judge_engine.permit_policy.authoritative)
-            if priority_eval is not None and not authoritative and not result_is_requirement(record.criteria, record.result):
-                evaluations.append(priority_eval)
-                priority_general_applied.extend(priority_meta.get("applied", []))
-                continue
-            normalized = normalize_record_units(record, rule_book, rule_product, audit=unit_normalizations)
-            normalized, result_alias = normalize_record_result(normalized, rule_book, rule_product)
-            evaluation = self.judge_engine.judge_record(normalized)
-            if result_alias:
-                result_normalizations.append(result_alias)
-                evaluation.reason = (evaluation.reason or "") + f"\nMD 결과 표기 사전: '{record.result}' → '{normalized.result}' ({result_alias['reason']})"
-            # UI/evidence keeps the submitted spelling even when an explicit MD alias was used.
-            evaluation.criteria, evaluation.result = record.criteria, record.result
-            evaluations.append(evaluation)
+        grouped_metadata: dict = {}
+        deterministic_first = _deterministic_first_enabled(self)
+        if deterministic_first:
+            evaluations, result_normalizations, grouped_metadata = (
+                _judge_deterministic_first_tests(
+                    pipeline=self,
+                    records=records,
+                    rule_book=rule_book,
+                    rule_product=rule_product,
+                    unit_normalizations=unit_normalizations,
+                    progress=progress,
+                )
+            )
+        else:
+            for test_index, record in enumerate(test_records, 1):
+                progress(f"시험 {test_index}/{len(test_records)} · {record.section_title or ''} · {record.test_name or ''}")
+                priority_eval, priority_meta = _general_method_priority_evaluation(record)
+                authoritative = bool(self.judge_engine.permit_policy and self.judge_engine.permit_policy.authoritative)
+                if priority_eval is not None and not authoritative and not result_is_requirement(record.criteria, record.result):
+                    evaluations.append(priority_eval)
+                    priority_general_applied.extend(priority_meta.get("applied", []))
+                    continue
+                normalized = normalize_record_units(
+                    record,
+                    rule_book,
+                    rule_product,
+                    audit=unit_normalizations,
+                )
+                normalized, result_alias = normalize_record_result(
+                    normalized, rule_book, rule_product
+                )
+                evaluation = self.judge_engine.judge_record(normalized)
+                if result_alias:
+                    result_normalizations.append(result_alias)
+                    evaluation.reason = (evaluation.reason or "") + f"\nMD 결과 표기 사전: '{record.result}' → '{normalized.result}' ({result_alias['reason']})"
+                # UI/evidence keeps the submitted spelling even when an explicit MD alias was used.
+                evaluation.criteria, evaluation.result = record.criteria, record.result
+                evaluations.append(evaluation)
 
         general_method_meta = _apply_general_test_method_rules(evaluations)
         if priority_general_applied:
@@ -836,7 +1260,15 @@ class DocumentJudgePipeline:
         # Attach comparison provenance after vetoes, so a failure cannot erase it.
         for evaluation in evaluations:
             for entry in unit_normalizations:
-                if entry["order_idx"] == evaluation.order_idx:
+                evaluation_position = getattr(evaluation, "record_position", None)
+                if isinstance(evaluation_position, int):
+                    matches = entry.get("record_position") == evaluation_position
+                else:
+                    matches = (
+                        entry.get("record_position") is None
+                        and entry["order_idx"] == evaluation.order_idx
+                    )
+                if matches:
                     evaluation.reason = (evaluation.reason or "") + "\n" + unit_audit_reason(entry)
         manufacturing_status, manufacturing_reason, manufacturing_meta = summarize_manufacturing_policies(
             policy_findings, rule_book, manufacturing_page_numbers)
@@ -866,7 +1298,7 @@ class DocumentJudgePipeline:
         for path, item in zip(self.permit_store.permit_pdf_paths, receipt["permits"]):
             if item["sha256"] and item["sha256"] != file_sha256(path):
                 raise RuntimeError("검수 도중 허가서 파일이 변경되었습니다. 변경된 파일로 다시 검수해 주세요.")
-        return ProcessingResult(
+        result = ProcessingResult(
             pdf_path=pdf_path,
             preview_image_path=preview_path,
             extracted_records=records,
@@ -878,7 +1310,11 @@ class DocumentJudgePipeline:
                 "llm_model": self.llm_client.model,
                 "llm_call_count": self.llm_client.call_count,
                 "llm_success_count": self.llm_client.success_count,
-                "llm_last_error": self.llm_client.last_error,
+                "llm_last_error": (
+                    _safe_group_last_error(self.llm_client.last_error)
+                    if deterministic_first
+                    else self.llm_client.last_error
+                ),
                 "record_count": len(records),
                 "rule_fingerprint": rule_book.fingerprint,
                 "policy_audit": policy_audit,
@@ -888,18 +1324,28 @@ class DocumentJudgePipeline:
                 "result_normalizations": result_normalizations,
                 "unit_normalizations": unit_normalizations,
                 "review_receipt": receipt,
-                "permit_llm_audit": getattr(self.llm_client, "permit_audit", []),
+                "permit_llm_audit": (
+                    _safe_group_provider_audit(getattr(self.llm_client, "permit_audit", []))
+                    if deterministic_first
+                    else getattr(self.llm_client, "permit_audit", [])
+                ),
                 "manufacturing_summary_judgement": manufacturing_status,
-                "extract_dir": str(extract_dir),
-                "run_workspace": str(work_dir),
+                "extract_dir": None if deterministic_first else str(extract_dir),
+                "run_workspace": None if deterministic_first else str(work_dir),
                 "extraction_reused": bool(reused_extract_dir),
                 "extraction_report": extraction_report,
                 "rag_doc_count": len(self.rag_store.docs),
                 "rag_sources": self.rag_store.loaded_sources,
                 "permit_pdf_count": len(self.permit_store.permit_pdf_paths),
                 "permit_chunk_count": len(self.permit_store.chunks),
-                "permit_paths": [str(path) for path in self.permit_store.permit_pdf_paths],
-                "resolved_permit_paths": [str(path) for path in self.permit_resolution.paths],
+                "permit_paths": [
+                    path.name if deterministic_first else str(path)
+                    for path in self.permit_store.permit_pdf_paths
+                ],
+                "resolved_permit_paths": [
+                    path.name if deterministic_first else str(path)
+                    for path in self.permit_resolution.paths
+                ],
                 "permit_policy_id": (
                     self.permit_resolution.policy.policy_id
                     if self.permit_resolution.policy is not None
@@ -911,7 +1357,7 @@ class DocumentJudgePipeline:
                 **_permit_index_metadata(self.permit_store),
                 "permit_extraction_diagnostics": [
                     {
-                        "path": str(path),
+                        "path": path.name if deterministic_first else str(path),
                         "ocr_mode": (
                             self.permit_resolution.policy.ocr_mode
                             if self.permit_resolution.policy is not None
@@ -939,9 +1385,16 @@ class DocumentJudgePipeline:
                 "numeric_precision_validation": numeric_meta,
                 "general_test_method_rules": general_method_meta,
                 "temporal_sequence_validation": temporal_meta,
+                **grouped_metadata,
             },
             manufacturing_summary_image_paths=manufacturing_image_paths,
             manufacturing_summary_status=manufacturing_status,
             manufacturing_summary_reason=manufacturing_reason,
             manufacturing_summary_page_numbers=manufacturing_page_numbers,
+            runtime_extract_dir=extract_dir,
+            runtime_workspace=work_dir,
+            runtime_permit_paths=tuple(self.permit_store.permit_pdf_paths),
         )
+        if deterministic_first:
+            result.metadata = _sanitize_target_metadata(result.metadata)
+        return result

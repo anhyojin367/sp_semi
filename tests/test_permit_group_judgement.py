@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from sp_pdf_judger.config import FAIL_LABEL, HOLD_LABEL, PASS_LABEL
+from sp_pdf_judger.clova_transport import ClovaServiceError
 from sp_pdf_judger.judgement import JudgeEngine
 from sp_pdf_judger.permit_conditions import parse_permit_conditions
 from sp_pdf_judger.permit_group_judgement import (
@@ -482,6 +483,74 @@ def test_partial_structure_never_becomes_deterministic_pass_but_fail_closes():
     assert classify_group(failed_group, candidates, (structured, unparsed), failed).path == "deterministic"
 
 
+def test_candidate_and_condition_identity_use_group_stage_normalization():
+    """Indexed paths retain ancestors/suffixes that grouping deliberately strips."""
+    fact = _fact()
+    group = _group(facts=(fact,))
+    candidate = replace(
+        _chunk(),
+        normalized_stage_path=(
+            "원료의약품 > Component A 중간체원액에 대한 시험"
+        ),
+        normalized_test_name="2.1.1 확인시험",
+    )
+    condition = replace(
+        _condition(),
+        stage_key="원료의약품 > Component A 중간체원액에 대한 시험",
+        test_key="2.1.1 확인시험",
+    )
+    executions = execute_permit_conditions((condition,), (fact,))
+
+    gate = classify_group(group, (candidate,), (condition,), executions)
+
+    assert (gate.path, gate.reason_code) == ("deterministic", "all_conditions_pass")
+
+
+def test_explicit_search_alias_is_preserved_in_candidate_compatibility():
+    fact = _fact()
+    group = replace(
+        _group(facts=(fact,)),
+        test_key="소유래플라스마부정시험",
+        compatible_test_keys=(
+            "소유래플라스마부정시험",
+            "소유래바이러스부정시험",
+        ),
+    )
+    candidate = replace(
+        _chunk(),
+        title="소유래바이러스부정시험",
+        normalized_test_name="소유래바이러스부정시험",
+    )
+    condition = replace(
+        _condition(),
+        test_key="소유래바이러스부정시험",
+    )
+    executions = execute_permit_conditions((condition,), (fact,))
+
+    gate = classify_group(group, (candidate,), (condition,), executions)
+
+    assert (gate.path, gate.reason_code) == ("deterministic", "all_conditions_pass")
+
+
+def test_fuzzy_substring_candidate_is_not_authoritative_compatibility():
+    fact = _fact()
+    group = _group(facts=(fact,))
+    candidate = replace(
+        _chunk(),
+        title="최종확인시험",
+        normalized_test_name="최종확인시험",
+    )
+    condition = replace(_condition(), test_key="최종확인시험")
+    executions = execute_permit_conditions((condition,), (fact,))
+
+    gate = classify_group(group, (candidate,), (condition,), executions)
+
+    assert (gate.path, gate.reason_code) == (
+        "hold_without_llm",
+        "candidate_incompatible",
+    )
+
+
 @pytest.mark.parametrize(
     "group,conditions,expected_reason",
     [
@@ -613,6 +682,51 @@ def test_semantic_pass_must_cite_result_evidence_for_every_group_member():
     assert (verdict.status, verdict.gate_path) == (HOLD_LABEL, "hold_without_llm")
 
 
+def test_semantic_pass_covers_distinct_positions_when_order_idx_repeats():
+    condition = _condition(
+        kind="unparsed",
+        operator=None,
+        value=None,
+        unit=None,
+        metric_key="unparsed",
+    )
+    first = replace(
+        _fact("first-row", numeric_value=None, unit=None, value="일치", order=1),
+        row_ref="record:1:position:0",
+    )
+    second = replace(
+        _fact("second-row", numeric_value=None, unit=None, value="일치", order=1),
+        row_ref="record:1:position:1",
+    )
+    group = replace(
+        _group(facts=(first, second), record_orders=(1, 1)),
+        record_positions=(0, 1),
+    )
+    response = GroundedGroupResponse(
+        selected_evidence_id="evidence-1",
+        decisions=[
+            GroundedConditionDecision(
+                condition_id=condition.condition_id,
+                status="pass",
+                fact_ids=[first.fact_id],
+                quote=condition.quote,
+            )
+        ],
+        status=PASS_LABEL,
+        reason="첫 번째 행만 인용",
+    )
+
+    verdict = validate_group_response(
+        response,
+        group,
+        (_chunk(),),
+        (condition,),
+        execute_permit_conditions((condition,), (first, second)),
+    )
+
+    assert (verdict.status, verdict.gate_path) == (HOLD_LABEL, "hold_without_llm")
+
+
 class _FakeGroupClient:
     enabled = True
 
@@ -678,6 +792,36 @@ def test_judge_group_calls_llm_once_only_for_semantic_ambiguity():
     )
 
     assert (verdict.status, verdict.gate_path) == (PASS_LABEL, "ambiguous_llm")
+    assert client.calls == 1
+
+
+def test_judge_group_propagates_provider_service_failure():
+    class FailingClient(_FakeGroupClient):
+        def explain_permit_group_once(self, **kwargs):
+            self.calls += 1
+            raise ClovaServiceError("rate_limit", 429, "42901")
+
+    condition = _condition(
+        kind="unparsed",
+        operator=None,
+        value=None,
+        unit=None,
+        metric_key="unparsed",
+        quote="예상되는 염기서열과 일치하여야 한다.",
+    )
+    fact = _fact(
+        numeric_value=None,
+        unit=None,
+        qualifier="fit",
+        value="예상 염기서열과 일치함",
+    )
+    client = FailingClient(None)
+
+    with pytest.raises(ClovaServiceError, match="42901"):
+        _engine(client).judge_permit_group(
+            _group(facts=(fact,)),
+            {"evidence-1": (condition,)},
+        )
     assert client.calls == 1
 
 

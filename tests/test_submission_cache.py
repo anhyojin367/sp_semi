@@ -126,6 +126,18 @@ def test_previous_aggregate_cache_version_cannot_be_reused(tmp_path):
         bridge._read_judgement_cache(cache)
 
 
+def test_pre_grouped_permit_cache_version_cannot_be_reused(tmp_path):
+    import pickle
+
+    cache = tmp_path / "pre-grouped.pickle"
+    cache.write_bytes(pickle.dumps({
+        "cache_version": "sp-app-direct-bridge-v105-20261005-permit-index",
+        "after_result": SimpleNamespace(metadata={}),
+    }))
+    with pytest.raises(bridge.JudgementCacheError):
+        bridge._read_judgement_cache(cache)
+
+
 def test_bridge_written_status_is_accepted_by_app_reader(monkeypatch, tmp_path):
     status_dir = tmp_path / "status"
     status_index = status_dir / "status_index.json"
@@ -142,6 +154,7 @@ def test_bridge_written_status_is_accepted_by_app_reader(monkeypatch, tmp_path):
         "rule_fingerprint": "rules-current",
         "permit_fingerprint": "permit-current",
         "detail_fingerprint": "detail-current",
+        "extraction_fingerprint": bridge.extraction_fingerprint(),
         "company": "회사",
         "product": "제품",
     })

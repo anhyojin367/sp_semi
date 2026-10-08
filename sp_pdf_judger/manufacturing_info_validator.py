@@ -113,7 +113,7 @@ def _load_records_json_from_result(result: Any) -> list[dict]:
     metadata = getattr(result, "metadata", None)
 
     if not isinstance(metadata, dict):
-        return []
+        metadata = {}
 
     candidates: list[Path] = []
 
@@ -122,7 +122,10 @@ def _load_records_json_from_result(result: Any) -> list[dict]:
     if records_json_path:
         candidates.append(Path(records_json_path))
 
-    extract_dir = metadata.get("extract_dir")
+    extract_dir = (
+        getattr(result, "runtime_extract_dir", None)
+        or metadata.get("extract_dir")
+    )
 
     if extract_dir:
         candidates.append(Path(extract_dir) / "05_records.json")

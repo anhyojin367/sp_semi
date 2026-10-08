@@ -292,6 +292,13 @@ class PolicyContext:
                  permit_store: PermitPdfStore | None = None):
         self.pdf_path = Path(pdf_path)
         self.records = records
+        # ``order_idx`` is a display/order hint and is not guaranteed to be
+        # unique after table expansion.  Preserve the exact input identity so
+        # row-level policy guards can target the same member that produced the
+        # finding.
+        self._record_positions = {
+            id(record): position for position, record in enumerate(records)
+        }
         self.product = product
         self.company = company
         self.llm = llm
@@ -334,6 +341,25 @@ class PolicyContext:
     def evidence(self, record):
         return {"source": "sp", "file": str(self.pdf_path), "page": record.page_start,
                 "quote": record.raw_text or record.content or record.result or ""}
+
+    def record_position(self, record):
+        return self._record_positions.get(id(record))
+
+
+def _test_guard(ctx, record, status, reason, comparator=None):
+    guard = {
+        "order_idx": record.order_idx,
+        "status": status,
+        "reason": reason,
+    }
+    position_getter = getattr(ctx, "record_position", None)
+    if callable(position_getter):
+        position = position_getter(record)
+        if isinstance(position, int):
+            guard["record_position"] = position
+    if comparator:
+        guard["comparator"] = comparator
+    return guard
 
 
 def finding(rule, status, reason, evidence=(), **details):
@@ -451,8 +477,9 @@ def duration(rule, ctx):
             reason = f"{r.test_name or r.section_title}: 온전한 시작·종료일이 필요합니다."
             missing.append(reason)
             if r.record_type == "test":
-                guards.append({"order_idx": r.order_idx, "status": "검수보류", "reason": reason,
-                               "comparator": "md_duration"})
+                guards.append(_test_guard(
+                    ctx, r, "검수보류", reason, "md_duration"
+                ))
             continue
         actual = (parsed[-1] - parsed[0]).days + int(rule.params.get("inclusive", False))
         checked += 1
@@ -460,8 +487,9 @@ def duration(rule, ctx):
             reason = f"{r.test_name}: {parsed[0]} ~ {parsed[-1]} = {actual}일, 최소 {rule.params['minimum_days']}일 필요"
             violations.append(reason)
             if r.record_type == "test":
-                guards.append({"order_idx": r.order_idx, "status": "검수불합격", "reason": reason,
-                               "comparator": "md_duration"})
+                guards.append(_test_guard(
+                    ctx, r, "검수불합격", reason, "md_duration"
+                ))
     return outcome(rule, violations, evidence, checked, missing=missing, test_guards=guards)
 
 
@@ -602,8 +630,13 @@ def storage_window(rule, ctx):
                     reason = f"{target.test_name or target.section_title} {actual}이 저장기한 {deadline}을 초과합니다."
                     errors.append(reason)
                     if target.record_type == "test":
-                        guards.append({"order_idx": target.order_idx, "status": "검수불합격",
-                                       "reason": reason, "comparator": "md_storage_window"})
+                        guards.append(_test_guard(
+                            ctx,
+                            target,
+                            "검수불합격",
+                            reason,
+                            "md_storage_window",
+                        ))
     return outcome(rule, errors, evidence, checked, missing=missing, test_guards=guards)
 
 
@@ -1003,7 +1036,7 @@ def labelled_numeric_compare(rule, ctx):
     status = "FAIL" if "검수불합격" in statuses else "HOLD" if not checks or "검수보류" in statuses else "PASS"
     return finding(rule, status, " / ".join(check.reason for check in checks) or "해당 시험 근거가 없습니다.",
         [item for basis in bases for item in basis["evidence"]], comparison_bases=bases, test_guards=[
-            {"order_idx": record.order_idx, "status": check.status, "reason": check.reason}
+            _test_guard(ctx, record, check.status, check.reason)
             for record, check in zip(records, checks) if check.status != "검수합격"])
 
 
@@ -1048,8 +1081,13 @@ def evaluate_policies(ctx, book=None):
                     single.select = lambda selector, row=record: [row]
                     check = OPERATIONS[rule.operation](rule, single)
                     if check.status == "FAIL":
-                        guards.append({"order_idx": record.order_idx, "status": "검수불합격",
-                            "reason": check.reason, "comparator": "md_" + rule.operation})
+                        guards.append(_test_guard(
+                            ctx,
+                            record,
+                            "검수불합격",
+                            check.reason,
+                            "md_" + rule.operation,
+                        ))
                 result.details["test_guards"] = guards
             findings.append(result)
         except ClovaServiceError:

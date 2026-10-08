@@ -34,6 +34,28 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _matching_catalog_entry(
+    root: Path,
+    company: str | None,
+    product: str | None,
+) -> dict[str, Any] | None:
+    """Return only an exact normalized company/product catalog match."""
+    catalog_path = root / "permits" / "catalog.json"
+    if not catalog_path.is_file() or company is None or product is None:
+        return None
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    company_key, product_key = _normalize(company), _normalize(product)
+    for candidate in catalog.get("permits", []):
+        if (
+            company_key
+            in {_normalize(str(alias)) for alias in candidate.get("companies", [])}
+            and product_key
+            in {_normalize(str(alias)) for alias in candidate.get("products", [])}
+        ):
+            return candidate
+    return None
+
+
 def permit_hash_map(resolution: ResolvedPermit) -> dict[Path, str]:
     """Return canonical permit paths keyed to their validated content digests."""
     hashes: dict[Path, str] = {}
@@ -64,18 +86,12 @@ def resolve_permits(explicit_paths: Iterable[Path], company: str | None, product
         else:
             errors.append(f"explicit permit missing: {path.name}")
     root = (Path(package_dir) if package_dir is not None else Path(__file__).parent).resolve()
-    catalog_path = root / "permits" / "catalog.json"
     entry: dict[str, Any] | None = None
     policy: PermitPolicy | None = None
-    if catalog_path.is_file() and company is not None and product is not None:
-        try:
-            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-            company_key, product_key = _normalize(company), _normalize(product)
-            for candidate in catalog.get("permits", []):
-                if company_key in {_normalize(str(a)) for a in candidate.get("companies", [])} and product_key in {_normalize(str(a)) for a in candidate.get("products", [])}:
-                    entry = candidate; break
-        except (OSError, json.JSONDecodeError, AttributeError) as exc:
-            errors.append(f"catalog error: {exc}")
+    try:
+        entry = _matching_catalog_entry(root, company, product)
+    except (OSError, json.JSONDecodeError, AttributeError) as exc:
+        errors.append(f"catalog error: {exc}")
     resolved = list(explicit)
     catalog_valid: bool | None = None
     catalog_hash: str | None = None
@@ -139,23 +155,47 @@ def resolve_submission_permits(explicit_paths: Iterable[Path], company: str | No
     paths = tuple(dict.fromkeys(Path(p).resolve() for p in explicit_paths))
     if not paths:
         return resolve_permits([], company, product, package_dir)
-    errors: list[str] = []
+    root = (Path(package_dir) if package_dir is not None else Path(__file__).parent).resolve()
+    catalog_errors: list[str] = []
+    path_errors: list[str] = []
+    target_entry: dict[str, Any] | None = None
+    try:
+        target_entry = _matching_catalog_entry(root, company, product)
+    except (OSError, json.JSONDecodeError, AttributeError) as exc:
+        catalog_errors.append(f"catalog error: {type(exc).__name__}")
     content_hashes: list[tuple[Path, str]] = []
     for path in paths:
         if not path.is_file():
-            errors.append(f"linked permit missing: {path.name}")
+            path_errors.append(f"linked permit missing: {path.name}")
             continue
         try:
             content_hashes.append((path, _sha256(path)))
         except OSError:
-            errors.append(f"linked permit unreadable: {path.name}")
+            path_errors.append(f"linked permit unreadable: {path.name}")
     valid = tuple(path for path, _ in content_hashes)
     policy = PermitPolicy(
         policy_id="submission-linked",
         authoritative=True,
-        ignore_section_numbers=True,
-        require_llm=True,
-        ocr_mode="auto",
+        ignore_section_numbers=bool(
+            target_entry.get("ignore_section_numbers", True)
+            if target_entry is not None
+            else True
+        ),
+        require_llm=bool(
+            target_entry.get("require_llm", True)
+            if target_entry is not None
+            else True
+        ),
+        ocr_mode=str(
+            target_entry.get("ocr_mode", "auto")
+            if target_entry is not None
+            else "auto"
+        ),
+        evaluation_mode=str(
+            target_entry.get("evaluation_mode", "legacy")
+            if target_entry is not None
+            else "legacy"
+        ),
     )
     entry = {"policy_id": policy.policy_id, "company": company, "product": product}
     hashes_by_path = dict(content_hashes)
@@ -170,7 +210,7 @@ def resolve_submission_permits(explicit_paths: Iterable[Path], company: str | No
         policy=policy,
         paths=valid,
         fingerprint=fingerprint,
-        errors=tuple(errors),
-        catalog_valid=False if errors else None,
+        errors=tuple([*catalog_errors, *path_errors]),
+        catalog_valid=False if path_errors else None,
         content_hashes=tuple(content_hashes),
     )

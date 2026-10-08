@@ -423,6 +423,36 @@ MD 규칙 / 개별 시험 상태 연결 → Pass / Fail / Hold
 
 ---
 
+## 2.8 Persistent Permit Index and Grouped Judgment
+
+허가서 PDF는 SP 한 건마다 다시 OCR·파싱하지 않습니다. 처음 사용하는 허가서는 PDF 내용과
+OCR/파서 스키마를 기준으로 한 구조화 인덱스로 원자적으로 저장하고, 이후 같은 허가서는 그
+인덱스를 읽습니다. 인덱스에는 페이지별 원문, OCR 출처, 시험·단계 chunk, source span,
+구조화 조건이 들어가며 SP 내용이나 API 응답은 저장하지 않습니다.
+
+```text
+허가서 첫 사용: PDF text extraction / 필요한 페이지 OCR
+                         ↓
+              Persistent structured permit index
+                         ↓
+SP 시험행: 동일 단계 + 동일 시험 + 동일 제조번호(batch) + 동일 방법/허가 후보로 그룹화
+                         ↓
+          Numeric / time / unit 조건을 코드로 결정적 비교
+                         ↓
+        ┌────────────────┴────────────────┐
+        │                                 │
+명확한 조건: Pass / Fail          의미가 모호한 조건만 CLOVA 1회
+                                          │
+                                  응답 불가·근거 부족: Hold
+```
+
+즉, 같은 시험·같은 배치의 여러 SP 행은 한 번에 판정하고 결과를 원래 행에 다시 연결합니다.
+수치, 기간, 시각, 개수, 단위처럼 코드로 비교 가능한 조건은 CLOVA에 보내지 않습니다.
+CLOVA는 구조화 조건만으로 확정할 수 없는 의미적 모호성이 남은 그룹에만 보조적으로 사용하며,
+근거가 부족하거나 provider를 사용할 수 없으면 추측하지 않고 Hold로 닫습니다.
+
+---
+
 # 3. Reliability & Traceability
 
 AI의 최종 출력만 저장하는 것이 아니라  
@@ -442,6 +472,12 @@ AI의 최종 출력만 저장하는 것이 아니라
 - `llm_call_count`
 - `llm_success_count`
 - `llm_last_error`
+- `permit_index_cache_hit`
+- `permit_index_elapsed_ms`
+- `permit_ocr_page_count`
+- `permit_group_path_counts`
+- `permit_group_provider_calls`
+- `permit_group_estimated_saved_calls`
 
 이를 통해 특정 결과가 어떤 RAG 자료, Domain Context, LLM 설정을 사용하여 생성됐는지 확인할 수 있습니다.
 
@@ -821,6 +857,32 @@ Domain Context 관련 테스트:
 ```bash
 python -m pytest tests/test_domain_details.py
 ```
+
+## Offline permit index benchmark
+
+다음 명령은 SP를 한 번 추출한 뒤, 격리된 빈 캐시에서 cold 실행과 같은 캐시를 재사용하는
+warm 실행을 연속 수행합니다.
+
+```powershell
+python scripts/benchmark_permit_index.py `
+  --sp "더미데이터/D00_정상기준본.pdf" `
+  --permit "sp_pdf_judger/permits/documents/sky_covione_multidose.pdf" `
+  --company "SK bioscience" `
+  --product "스카이코비원멀티주" `
+  --cache-dir ".local_validation/permit-index-benchmark"
+```
+
+`--company`, `--product`, `--cache-dir`는 선택 사항입니다. `--cache-dir`를 지정하면 그
+디렉터리 아래에 새 benchmark 전용 캐시를 남기며, 기존 캐시를 삭제하거나 cold 측정에
+재사용하지 않습니다. 생략하면 현재 작업 디렉터리 아래의 임시 캐시를 사용하고 종료 시
+정리합니다.
+
+출력 JSON은 cold/warm 전체 경과 시간과 인덱스 경과 시간, `cache_hit`, OCR 페이지 및
+출처, permit extractor/chunk parser/condition parser 호출 수, 그룹 경로별 개수,
+provider 호출 수, 그룹화로 절약한 추정 호출 수를 함께 보여 줍니다. 이 benchmark는
+CLOVA client와 provider 요청 경계를 실행 전에 비활성화하고 네트워크 연결도 차단합니다.
+모호한 그룹은 provider를 호출하지 않고 Hold가 되며, 호출 시도가 감지되면 결과를 성공으로
+출력하지 않고 오류로 종료합니다.
 
 ---
 

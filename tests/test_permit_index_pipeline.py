@@ -75,7 +75,17 @@ def _run(pipeline, env):
     static = SimpleNamespace(pdf_path=env.sp_pdf, metadata={}, preview_image_path=None,
                              manufacturing_summary_page_numbers=[],
                              manufacturing_summary_image_paths=[])
-    return pipeline.run(env.sp_pdf, extracted_records=[], static_result=static)
+    fixture_record = ExtractedRecord(
+        order_idx=1,
+        record_type="content",
+        section_title="인덱스 파이프라인 픽스처",
+        content="인덱스 메타데이터 검증용 레코드",
+    )
+    return pipeline.run(
+        env.sp_pdf,
+        extracted_records=[fixture_record],
+        static_result=static,
+    )
 
 
 def test_fresh_pipeline_warm_load_skips_all_extraction_and_parsing(pipeline_env, monkeypatch):
@@ -343,7 +353,12 @@ def test_direct_pipeline_restores_legacy_store_when_policy_evaluation_raises(
     with pytest.raises(RuntimeError, match="policy failed"):
         pipeline.run(
             pipeline_env.sp_pdf,
-            extracted_records=[],
+            extracted_records=[ExtractedRecord(
+                order_idx=1,
+                record_type="content",
+                section_title="정책 예외 픽스처",
+                content="정책 컨텍스트 복구 검증",
+            )],
             static_result=static,
         )
 
@@ -369,9 +384,9 @@ def test_target_metadata_has_sanitized_cold_and_warm_index_audit(pipeline_env):
         encoded = json.dumps(new_metadata, ensure_ascii=False)
         assert str(pipeline_env.permit.parent) not in encoded
         assert "source_file" in encoded and "permit.pdf" in encoded
-        assert metadata["permit_paths"] == [str(pipeline_env.permit.resolve())]
-        assert metadata["resolved_permit_paths"] == [str(pipeline_env.permit.resolve())]
-        assert metadata["permit_extraction_diagnostics"][0]["path"] == str(pipeline_env.permit.resolve())
+        assert metadata["permit_paths"] == [pipeline_env.permit.name]
+        assert metadata["resolved_permit_paths"] == [pipeline_env.permit.name]
+        assert metadata["permit_extraction_diagnostics"][0]["path"] == pipeline_env.permit.name
 
 
 def test_new_diagnostics_whitelist_fields_and_reduce_unsafe_failure(pipeline_env):

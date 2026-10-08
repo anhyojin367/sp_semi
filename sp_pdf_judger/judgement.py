@@ -2504,6 +2504,22 @@ class JudgeEngine:
             parts.append(f"{name}: {value}")
         return "\n".join(parts)
 
+    def permit_group_preflight_reason(self) -> str | None:
+        """Return a safe global health failure before candidate classification."""
+        if self.permit_catalog_valid is False:
+            return "permit_catalog_invalid"
+        store = self.permit_store
+        if store is None or not getattr(store, "enabled", False):
+            return "permit_store_unavailable"
+        for raw_error in getattr(store, "extraction_errors", ()) or ():
+            folded = clean_text(raw_error).casefold()
+            if folded.startswith("permit index ") or re.search(
+                r"^(?:could not read permit pdf:|could not extract permit |could not render permit ocr pages:)",
+                folded,
+            ):
+                return "permit_index_unusable"
+        return None
+
     def judge_permit_group(self, group, conditions_by_evidence_id):
         """Judge one explicit stage/batch/test group against indexed permit IR.
 
@@ -2532,10 +2548,9 @@ class JudgeEngine:
 
         store = self.permit_store
         candidate_ids = tuple(dict.fromkeys(group.candidate_evidence_ids))
-        if self.permit_catalog_valid is False:
-            return hold("permit_catalog_invalid", evidence_ids=candidate_ids)
-        if store is None or not getattr(store, "enabled", False):
-            return hold("permit_store_unavailable", evidence_ids=candidate_ids)
+        preflight_reason = self.permit_group_preflight_reason()
+        if preflight_reason is not None:
+            return hold(preflight_reason, evidence_ids=candidate_ids)
 
         chunks_by_id = {
             clean_text(getattr(chunk, "evidence_id", "")): chunk
@@ -2569,15 +2584,6 @@ class JudgeEngine:
         for raw_error in getattr(store, "extraction_errors", ()) or ():
             error = clean_text(raw_error)
             folded = error.casefold()
-            if folded.startswith("permit index ") or re.search(
-                r"^(?:could not read permit pdf:|could not extract permit |could not render permit ocr pages:)",
-                folded,
-            ):
-                return hold(
-                    "permit_index_unusable",
-                    condition_ids=(condition.condition_id for condition in conditions),
-                    evidence_ids=candidate_ids,
-                )
             unreadable = re.match(r"^permit ocr page (\d+) is unreadable$", folded)
             if unreadable and int(unreadable.group(1)) in candidate_pages:
                 return hold(
@@ -2646,6 +2652,8 @@ class JudgeEngine:
                 conditions=conditions,
                 executions=executions,
             )
+        except ClovaServiceError:
+            raise
         except Exception:
             response = None
         if response is None:
@@ -3414,6 +3422,30 @@ class JudgeEngine:
             norm_result or clean_text(result),
             source,
         )
+
+    def judge_record_primary(self, record: ExtractedRecord) -> Evaluation:
+        """Run the existing SP-only verdict without permit or provider effects.
+
+        Deterministic permit grouping still needs the original row/table verdict
+        for genuine permit misses and for UI lot-row evidence.  Temporarily
+        detaching both external judgement sources keeps that baseline local and
+        guarantees this helper cannot spend a provider call.
+        """
+        saved_store = self.permit_store
+        saved_policy = self.permit_policy
+        saved_catalog_valid = self.permit_catalog_valid
+        saved_client = self.llm_client
+        self.permit_store = None
+        self.permit_policy = None
+        self.permit_catalog_valid = None
+        self.llm_client = None
+        try:
+            return JudgeEngine.judge_record(self, record)
+        finally:
+            self.permit_store = saved_store
+            self.permit_policy = saved_policy
+            self.permit_catalog_valid = saved_catalog_valid
+            self.llm_client = saved_client
 
     def judge_record(self, record: ExtractedRecord) -> Evaluation:
         # A reused engine/record ID must not inherit a previous document result.

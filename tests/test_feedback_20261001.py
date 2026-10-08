@@ -56,16 +56,21 @@ def test_full_unit_denominator_is_not_dropped(criterion, result, status):
 
 def test_storage_deadline_vetoes_only_the_offending_test():
     source = ExtractedRecord(record_type="content", content="제조년월일: 2025.06.30\n허가된 저장기간: 18 개월")
-    tests = [ExtractedRecord(order_idx=i, test_name="pH", test_date=day)
-             for i, day in [(1, "2025.07.18"), (2, "2027.07.18")]]
+    tests = [ExtractedRecord(order_idx=2, test_name="pH", test_date=day)
+             for day in ("2025.07.18", "2027.07.18")]
     context = ctx([source, *tests])
     context.select = lambda selector: [source] if selector.get("type") == "content" else tests
+    positions = {id(record): position for position, record in enumerate([source, *tests])}
+    context.record_position = lambda record: positions[id(record)]
     rule = Rule(id="R16", title="저장기한", instruction="저장기한 검사", operation="storage_window",
                 selector={"type": "content"}, params={"target": {"type": "test"}})
     result = storage_window(rule, context)
     assert result.status == "FAIL"
     assert [g["order_idx"] for g in result.details["test_guards"]] == [2]
-    evs = [Evaluation(order_idx=i, final_status=PASS_LABEL, reason="pH 충족") for i in (1, 2)]
+    assert result.details["test_guards"][0]["record_position"] == 2
+    evs = [Evaluation(order_idx=2, record_position=position,
+                      final_status=PASS_LABEL, reason="pH 충족")
+           for position in (1, 2)]
     apply_policy_test_guards(evs, [result])
     assert [e.final_status for e in evs] == [PASS_LABEL, FAIL_LABEL]
     assert "2026-12-30" in evs[1].reason and "pH 충족" not in evs[1].reason

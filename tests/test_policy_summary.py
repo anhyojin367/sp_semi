@@ -95,3 +95,75 @@ def test_explicit_md_test_guard_blocks_llm_pass_and_preserves_previous_audit():
     assert audit[0]["previous_reason"] == "모델 합격"
     ev.final_status = "검수불합격"
     assert apply_policy_test_guards([ev], [f]) == [] and ev.final_status == "검수불합격"
+
+
+def test_policy_guard_targets_position_and_synchronizes_grouped_lot_rows():
+    from sp_pdf_judger.schemas import Evaluation
+    from sp_pdf_judger.policy_summary import apply_policy_test_guards
+
+    first = Evaluation(
+        order_idx=4,
+        record_position=0,
+        record_type="test",
+        final_status="검수합격",
+        reason="허가 그룹 합격",
+        source="permit_group_deterministic",
+        comparison_completed=True,
+        lot_judgements=[{
+            "item_value": "row-a",
+            "status": "검수합격",
+            "reason": "허가 그룹 합격",
+            "source": "permit_group_deterministic",
+        }],
+    )
+    second = Evaluation(
+        order_idx=4,
+        record_position=1,
+        record_type="test",
+        final_status="검수합격",
+        reason="둘째 행 합격",
+        source="permit_group_deterministic",
+        comparison_completed=True,
+    )
+    guarded = finding("CUSTOM", "FAIL")
+    guarded.details["test_guards"] = [{
+        "order_idx": 4,
+        "record_position": 0,
+        "status": "검수불합격",
+        "reason": "첫 행만 위반",
+    }]
+
+    audit = apply_policy_test_guards([first, second], [guarded])
+
+    assert first.final_status == "검수불합격"
+    assert first.lot_judgements[0]["status"] == "검수불합격"
+    assert first.lot_judgements[0]["reason"] == first.reason
+    assert first.lot_judgements[0]["source"] == "md_policy_guard"
+    assert second.final_status == "검수합격"
+    assert audit[0]["record_position"] == 0
+
+
+def test_position_guard_falls_back_to_order_for_legacy_evaluations():
+    """Other products still use evaluations created before position fan-out."""
+    from sp_pdf_judger.schemas import Evaluation
+    from sp_pdf_judger.policy_summary import apply_policy_test_guards
+
+    legacy = Evaluation(
+        order_idx=4,
+        record_type="test",
+        final_status="검수합격",
+        reason="기존 판정",
+        source="rule",
+    )
+    guarded = finding("CUSTOM", "FAIL")
+    guarded.details["test_guards"] = [{
+        "order_idx": 4,
+        "record_position": 0,
+        "status": "검수불합격",
+        "reason": "기존 정책 위반",
+    }]
+
+    audit = apply_policy_test_guards([legacy], [guarded])
+
+    assert legacy.final_status == "검수불합격"
+    assert len(audit) == 1

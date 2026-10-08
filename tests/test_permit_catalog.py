@@ -159,6 +159,89 @@ def test_non_target_catalog_policies_remain_legacy(tmp_path):
     assert result.policy.evaluation_mode == "legacy"
 
 
+def test_shipped_dongkook_sky_covione_does_not_widen_sk_policy_scope():
+    """Product mapping must not turn a different company into the SK target."""
+    result = resolve_permits(
+        [],
+        "동국바이오사이언스",
+        "스카이코비원멀티주",
+    )
+
+    assert result.policy is None
+    assert result.paths == ()
+
+
+def test_submission_linked_wrong_company_keeps_legacy_mode(tmp_path):
+    """A linked PDF does not bypass the exact company/product policy boundary."""
+    linked = tmp_path / "uploaded-permit.pdf"
+    linked.write_bytes(b"linked permit")
+
+    result = resolve_submission_permits(
+        [linked],
+        "동국바이오사이언스",
+        "스카이코비원멀티주",
+    )
+
+    assert result.paths == (linked.resolve(),)
+    assert result.policy is not None
+    assert result.policy.policy_id == "submission-linked"
+    assert result.policy.evaluation_mode == "legacy"
+
+
+def test_submission_linked_sk_sky_covione_inherits_grouped_mode(tmp_path):
+    linked = tmp_path / "uploaded-target-permit.pdf"
+    linked.write_bytes(b"linked target permit")
+
+    result = resolve_submission_permits(
+        [linked],
+        "SK바이오사이언스",
+        "스카이코비원멀티주",
+    )
+
+    assert result.paths == (linked.resolve(),)
+    assert result.policy is not None
+    assert result.policy.evaluation_mode == "deterministic_first"
+
+
+def test_submission_linked_non_target_keeps_legacy_mode(tmp_path):
+    linked = tmp_path / "other-permit.pdf"
+    linked.write_bytes(b"linked permit")
+
+    result = resolve_submission_permits(
+        [linked],
+        "동국바이오사이언스",
+        "다른제품",
+    )
+
+    assert result.policy is not None
+    assert result.policy.evaluation_mode == "legacy"
+
+
+def test_submission_linked_non_target_catalog_parse_error_does_not_fail_closed(
+    tmp_path,
+):
+    package = tmp_path / "package"
+    (package / "permits").mkdir(parents=True)
+    (package / "permits" / "catalog.json").write_text(
+        "{invalid json",
+        encoding="utf-8",
+    )
+    linked = tmp_path / "linked.pdf"
+    linked.write_bytes(b"linked permit")
+
+    result = resolve_submission_permits(
+        [linked],
+        "다른회사",
+        "다른제품",
+        package,
+    )
+
+    assert result.policy is not None
+    assert result.policy.evaluation_mode == "legacy"
+    assert result.paths == (linked.resolve(),)
+    assert result.catalog_valid is None
+
+
 def test_resolution_exposes_one_precomputed_hash_per_canonical_valid_path_in_order(tmp_path):
     """Catch path/hash drift or duplicate hashes after canonical resolution."""
     package = _catalog(tmp_path, sha256="85441a43c7cb9f242a5c20c6648026689c795ad4e8321e215bf68d48fc9a4b1c")

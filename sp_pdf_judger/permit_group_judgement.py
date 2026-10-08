@@ -14,7 +14,12 @@ from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any, Iterable, Literal, Sequence
 
 from .config import FAIL_LABEL, HOLD_LABEL, PASS_LABEL
-from .permit_grouping import PermitGroup, SPFact
+from .permit_grouping import (
+    PermitGroup,
+    SPFact,
+    _normalize_stage_key,
+    _normalize_test_key,
+)
 from .permit_models import PermitChunk, PermitCondition
 from .utils import clean_text
 
@@ -705,26 +710,56 @@ def _candidate_identity(candidate: PermitChunk) -> str:
 
 
 def _compatible_candidate(group: PermitGroup, candidate: PermitChunk) -> bool:
-    group_stage = _compact(group.stage_key)
-    candidate_stage = _compact(candidate.normalized_stage_path)
-    group_test = _compact(group.test_key)
-    candidate_test = _compact(candidate.normalized_test_name or candidate.title)
-    stage_ok = bool(group_stage and candidate_stage) and (
-        candidate_stage == group_stage or candidate_stage.endswith(group_stage)
+    group_stage = _normalize_stage_key(group.stage_key)
+    group_test = _normalize_test_key(group.test_key)
+    candidate_test = _normalize_test_key(
+        candidate.normalized_test_name or candidate.title
     )
-    return stage_ok and bool(group_test and candidate_test) and candidate_test == group_test
+    candidate_stages = tuple(
+        dict.fromkeys(
+            _normalize_stage_key(value)
+            for value in (
+                candidate.normalized_stage_path,
+                *candidate.section_path_titles[:-1],
+            )
+            if _normalize_stage_key(value)
+        )
+    )
+    stage_ok = bool(group_stage and candidate_stages) and any(
+        stage == group_stage
+        or stage.endswith(group_stage)
+        for stage in candidate_stages
+    )
+    compatible_tests = {
+        _normalize_test_key(value)
+        for value in (group.compatible_test_keys or (group_test,))
+        if _normalize_test_key(value)
+    }
+    return (
+        stage_ok
+        and bool(group_test and candidate_test)
+        and candidate_test in compatible_tests
+    )
 
 
 def _compatible_condition(group: PermitGroup, condition: PermitCondition) -> bool:
-    condition_stage = _compact(condition.stage_key)
-    condition_test = _compact(condition.test_key)
-    group_stage = _compact(group.stage_key)
-    group_test = _compact(group.test_key)
+    condition_stage = _normalize_stage_key(condition.stage_key)
+    condition_test = _normalize_test_key(condition.test_key)
+    group_stage = _normalize_stage_key(group.stage_key)
+    group_test = _normalize_test_key(group.test_key)
+    compatible_tests = {
+        _normalize_test_key(value)
+        for value in (group.compatible_test_keys or (group_test,))
+        if _normalize_test_key(value)
+    }
     return (
         bool(condition_stage and group_stage)
-        and (condition_stage == group_stage or condition_stage.endswith(group_stage))
+        and (
+            condition_stage == group_stage
+            or condition_stage.endswith(group_stage)
+        )
         and bool(condition_test and group_test)
-        and condition_test == group_test
+        and condition_test in compatible_tests
     )
 
 
@@ -735,6 +770,11 @@ def _eligible_facts(group: PermitGroup) -> tuple[SPFact, ...]:
         if _nfkc(fact.field).strip().casefold() in _OBSERVATION_FIELDS
         and bool(clean_text(fact.value))
     )
+
+
+def _fact_record_position(fact: SPFact) -> int | None:
+    match = re.search(r"(?:^|:)position:(\d+)(?::|$)", clean_text(fact.row_ref))
+    return int(match.group(1)) if match else None
 
 
 def classify_group(
@@ -774,11 +814,22 @@ def classify_group(
         return GateDecision("hold_without_llm", "candidate_incompatible")
     if not _eligible_facts(group):
         return GateDecision("hold_without_llm", "fact_missing")
-    eligible_member_orders = {
-        fact.record_order_idx for fact in _eligible_facts(group)
-    }
-    if any(order not in eligible_member_orders for order in group.record_order_idxs):
-        return GateDecision("hold_without_llm", "fact_missing")
+    eligible = _eligible_facts(group)
+    if group.record_positions:
+        eligible_member_positions = {
+            position
+            for fact in eligible
+            if (position := _fact_record_position(fact)) is not None
+        }
+        if any(
+            position not in eligible_member_positions
+            for position in group.record_positions
+        ):
+            return GateDecision("hold_without_llm", "fact_missing")
+    else:
+        eligible_member_orders = {fact.record_order_idx for fact in eligible}
+        if any(order not in eligible_member_orders for order in group.record_order_idxs):
+            return GateDecision("hold_without_llm", "fact_missing")
     # Candidate failures are alternatives until the candidate is selected.  A
     # flattened union must never turn one rejected alternative into group FAIL.
     if len(compatible) > 1:
@@ -976,10 +1027,23 @@ def validate_group_response(
             and execution.reason_code in {"qualifier_missing", "fact_missing"}
         )
         if semantic_decision and decision_status in {"pass", "fail"}:
-            cited_member_orders = {
-                known_facts[item].record_order_idx for item in decision_fact_ids
-            }
-            if any(order not in cited_member_orders for order in group.record_order_idxs):
+            if group.record_positions:
+                cited_members = {
+                    position
+                    for item in decision_fact_ids
+                    if (position := _fact_record_position(known_facts[item])) is not None
+                }
+                missing_member = any(
+                    position not in cited_members for position in group.record_positions
+                )
+            else:
+                cited_members = {
+                    known_facts[item].record_order_idx for item in decision_fact_ids
+                }
+                missing_member = any(
+                    order not in cited_members for order in group.record_order_idxs
+                )
+            if missing_member:
                 return _hold_verdict(
                     group,
                     "member_fact_coverage_invalid",

@@ -12,10 +12,26 @@ def apply_policy_test_guards(evaluations, findings):
     the preceding verdict in the audit so disagreements remain inspectable.
     """
     audit = []
+    by_position = {
+        evaluation.record_position: evaluation
+        for evaluation in evaluations
+        if evaluation.record_type == "test"
+        and isinstance(getattr(evaluation, "record_position", None), int)
+    }
     by_order = {evaluation.order_idx: evaluation for evaluation in evaluations if evaluation.record_type == "test"}
     for finding in findings:
         for guard in finding.details.get("test_guards", []):
-            evaluation = by_order.get(guard["order_idx"])
+            guard_position = guard.get("record_position")
+            if isinstance(guard_position, int):
+                evaluation = by_position.get(guard_position)
+                # Legacy/non-target evaluations predate record-position fan-out.
+                # Fall back only when the whole evaluation set is legacy; a
+                # partial miss in a position-aware set must never hit a sibling
+                # that happens to share the same order index.
+                if evaluation is None and not by_position:
+                    evaluation = by_order.get(guard["order_idx"])
+            else:
+                evaluation = by_order.get(guard["order_idx"])
             if evaluation is None or guard["status"] not in {FAIL_LABEL, HOLD_LABEL}:
                 continue
             # Keep every proven failure, but never let a missing-evidence guard
@@ -25,14 +41,21 @@ def apply_policy_test_guards(evaluations, findings):
             message = finding.rule_id + ": " + guard["reason"]
             if message in (evaluation.reason or "").splitlines():
                 continue
-            audit.append({"rule_id": finding.rule_id, "order_idx": evaluation.order_idx,
-                "previous_status": evaluation.final_status, "previous_reason": evaluation.reason, "previous_source": evaluation.source})
+            audit_entry = {"rule_id": finding.rule_id, "order_idx": evaluation.order_idx,
+                "previous_status": evaluation.final_status, "previous_reason": evaluation.reason, "previous_source": evaluation.source}
+            if isinstance(getattr(evaluation, "record_position", None), int):
+                audit_entry["record_position"] = evaluation.record_position
+            audit.append(audit_entry)
             preceding_failure = evaluation.reason if evaluation.final_status == FAIL_LABEL else ""
             evaluation.final_status = guard["status"]
             evaluation.reason = "\n".join(part for part in (preceding_failure, message) if part)
             evaluation.source = "md_policy_guard"
             evaluation.comparator = guard.get("comparator", "md_labelled_numeric")
             evaluation.comparison_completed = guard["status"] == FAIL_LABEL
+            for row in evaluation.lot_judgements:
+                row["status"] = evaluation.final_status
+                row["reason"] = evaluation.reason
+                row["source"] = evaluation.source
     return audit
 
 

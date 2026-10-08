@@ -61,15 +61,21 @@ class PermitTextView:
     furniture: frozenset[str] = frozenset()
     line_edits: tuple[tuple[str, str], ...] = ()
     guarded_permit_orders: frozenset[int] = frozenset()
+    guarded_permit_positions: frozenset[int] = frozenset()
 
     def has_permit_basis(self, evaluation) -> bool:
         source = getattr(evaluation, "source", "") or ""
         # MD guards replace the verdict/source but retain normalized_criteria.
         # Recover its provenance only from the saved guard audit, never from
         # the test name or a criterion that happens to resemble a permit.
-        return source.startswith("permit_pdf") or (
-            source == "md_policy_guard"
-            and getattr(evaluation, "order_idx", None) in self.guarded_permit_orders)
+        if source.startswith("permit_pdf"):
+            return True
+        if source != "md_policy_guard":
+            return False
+        position = getattr(evaluation, "record_position", None)
+        if isinstance(position, int):
+            return position in self.guarded_permit_positions
+        return getattr(evaluation, "order_idx", None) in self.guarded_permit_orders
 
     def format_quote(self, text: str | None) -> str:
         raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
@@ -155,7 +161,11 @@ def permit_view_for_result(result) -> PermitTextView:
     meta = getattr(result, "metadata", {}) or {}
     receipts = meta.get("review_receipt", {}).get("permits", [])
     views = []
-    for path in meta.get("permit_paths", []):
+    permit_paths = (
+        getattr(result, "runtime_permit_paths", ())
+        or meta.get("permit_paths", [])
+    )
+    for path in permit_paths:
         file = Path(path)
         hashes = {r.get("sha256") for r in receipts if r.get("name") == file.name and r.get("sha256")}
         if len(hashes) != 1:
@@ -173,11 +183,26 @@ def permit_view_for_result(result) -> PermitTextView:
     # Without a per-quote document binding, multiple permit files may contain
     # visually identical digit strings with different meanings. Do not guess.
     edits = tuple((k, next(iter(v))) for k, v in variants.items() if len(v) == 1) if len(views) == 1 else ()
+    guard_audit = [
+        row for row in meta.get("policy_test_guard_audit", [])
+        if isinstance(row, dict)
+        and str(row.get("previous_source") or "").startswith("permit_pdf")
+    ]
+    guarded_positions = frozenset(
+        row["record_position"] for row in guard_audit
+        if type(row.get("record_position")) is int
+    )
     guarded_orders = frozenset(
-        row["order_idx"] for row in meta.get("policy_test_guard_audit", [])
-        if isinstance(row, dict) and type(row.get("order_idx")) is int
-        and str(row.get("previous_source") or "").startswith("permit_pdf"))
-    return PermitTextView(frozenset().union(*(v.furniture for v in views)), edits, guarded_orders)
+        row["order_idx"] for row in guard_audit
+        if type(row.get("order_idx")) is int
+        and type(row.get("record_position")) is not int
+    )
+    return PermitTextView(
+        frozenset().union(*(v.furniture for v in views)),
+        edits,
+        guarded_orders,
+        guarded_positions,
+    )
 
 
 def permit_reason_view(reason: str | None, criteria: str | None, view: PermitTextView) -> str:

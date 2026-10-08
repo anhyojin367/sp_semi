@@ -281,6 +281,11 @@ def build_document_tree(
     records: list[ExtractedRecord],
     evaluations: list[Evaluation],
 ) -> list[TreeNode]:
+    evaluation_by_position = {
+        ev.record_position: ev
+        for ev in evaluations
+        if isinstance(ev.record_position, int)
+    }
     evaluation_by_order = {
         ev.order_idx: ev
         for ev in evaluations
@@ -299,7 +304,7 @@ def build_document_tree(
 
     # 2. heading은 섹션 생성에만 사용하고 카드로 렌더링하지 않음
     # 3. content/test는 반드시 자기 section_number와 정확히 같은 섹션 아래에만 붙임
-    for record in records:
+    for record_position, record in enumerate(records):
         record_type = clean_text(record.record_type)
 
         if record_type == "heading":
@@ -345,7 +350,15 @@ def build_document_tree(
             )
 
         elif record_type == "test":
-            ev = evaluation_by_order.get(record.order_idx)
+            ev = evaluation_by_position.get(record_position)
+            if ev is None:
+                ev = evaluation_by_order.get(record.order_idx)
+
+            tree_identity = (
+                ev.record_position
+                if ev is not None and ev.record_position is not None
+                else record.order_idx
+            )
 
             title = (
                 clean_text(record.test_name)
@@ -356,7 +369,7 @@ def build_document_tree(
 
             parent.children.append(
                 TreeNode(
-                    key=f"test-{record.order_idx}-{section_number}-{slugify(title)}",
+                    key=f"test-{tree_identity}-{section_number}-{slugify(title)}",
                     title=title,
                     level=parent.level + 1,
                     section_number=record.section_number,

@@ -66,6 +66,8 @@ class PermitGroup:
     candidate_evidence_ids: tuple[str, ...]
     blocker_code: str | None
     batch_evidence: BatchEvidence
+    compatible_test_keys: tuple[str, ...] = ()
+    record_positions: tuple[int, ...] = ()
 
 
 _PRIMARY_LABEL_PATTERN = r"(?:제조\s*번호|배치\s*번호|로트\s*번호|lot\s*no\.?)"
@@ -481,7 +483,10 @@ def _record_facts(
     return tuple(facts)
 
 
-def _candidate_ids(permit_store: Any, record: ExtractedRecord) -> tuple[str, ...]:
+def _candidate_identity(
+    permit_store: Any,
+    record: ExtractedRecord,
+) -> tuple[str, ...]:
     identity_record = replace(
         record,
         section_number=None,
@@ -521,6 +526,16 @@ def _blocker_code(
         "conflict": "batch_conflict",
         "material_lot": "material_lot",
     }.get(batch_evidence.state)
+
+
+def _compatible_test_keys(permit_store: Any, test_key: str) -> tuple[str, ...]:
+    keys = {_normalize_test_key(test_key)}
+    aliases = getattr(permit_store, "search_aliases", {})
+    if isinstance(aliases, Mapping):
+        for alias in aliases.get(_normalize_test_key(test_key), ()) or ():
+            keys.add(_normalize_test_key(alias))
+    keys.discard("")
+    return tuple(sorted(keys))
 
 
 def _combine_batch_evidence(
@@ -573,6 +588,7 @@ def build_permit_groups(
         stage = _stage_key(record)
         test = _normalize_test_key(getattr(record, "test_name", None))
         method = _normalize_method_key(getattr(record, "method", None))
+        compatible_tests = _compatible_test_keys(permit_store, test)
         evidence = _record_batch_evidence(
             record,
             stage_key=stage,
@@ -585,10 +601,15 @@ def build_permit_groups(
         )
         candidate_ids: tuple[str, ...] = ()
         if blocker is None:
-            candidate_ids = _candidate_ids(permit_store, record)
+            candidate_ids = _candidate_identity(permit_store, record)
         order = _order_idx(record, position)
-        if blocker is None:
+        if blocker is None and candidate_ids:
             key = ("eligible", stage, test, evidence.batch, method, candidate_ids)
+        elif blocker is None:
+            # A genuine permit miss preserves the existing per-record SP
+            # verdict.  Keep such rows separate so one row can never supply
+            # another row's primary result.
+            key = ("permit_not_found", position, order)
         else:
             key = ("blocked", position, order, blocker)
         bucket = buckets.setdefault(
@@ -599,6 +620,7 @@ def build_permit_groups(
                 "batch": evidence.batch,
                 "method": method,
                 "candidate_ids": candidate_ids,
+                "compatible_tests": compatible_tests,
                 "blocker": blocker,
                 "orders": [],
                 "positions": [],
@@ -628,6 +650,7 @@ def build_permit_groups(
                 "batch": bucket["batch"],
                 "method_key": bucket["method"],
                 "candidate_evidence_ids": bucket["candidate_ids"],
+                "compatible_test_keys": bucket["compatible_tests"],
                 "blocker_code": bucket["blocker"],
                 "record_positions": bucket["positions"],
                 "record_order_idxs": bucket["orders"],
@@ -644,6 +667,8 @@ def build_permit_groups(
             candidate_evidence_ids=tuple(bucket["candidate_ids"]),
             blocker_code=bucket["blocker"],
             batch_evidence=combined_evidence,
+            compatible_test_keys=tuple(bucket["compatible_tests"]),
+            record_positions=tuple(bucket["positions"]),
         )
         groups.append(group)
         audit.append(
@@ -653,8 +678,10 @@ def build_permit_groups(
                 "test_key": group.test_key,
                 "batch": group.batch,
                 "method_key": group.method_key,
+                "record_positions": list(bucket["positions"]),
                 "record_order_idxs": list(group.record_order_idxs),
                 "candidate_evidence_ids": list(group.candidate_evidence_ids),
+                "compatible_test_keys": list(group.compatible_test_keys),
                 "blocker_code": group.blocker_code,
                 "batch_state": group.batch_evidence.state,
                 "fact_ids": [fact.fact_id for fact in group.facts],

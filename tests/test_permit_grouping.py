@@ -154,6 +154,36 @@ def test_same_stage_test_batch_method_and_candidates_share_one_group_without_mut
     assert str(Path.cwd()) not in json.dumps(audit, ensure_ascii=False)
 
 
+def test_fuzzy_search_result_does_not_become_its_own_compatibility_alias():
+    class FuzzyStore:
+        search_aliases = {}
+
+        def search(self, _record, top_k=12):
+            return [
+                SimpleNamespace(
+                    evidence_id="fuzzy-evidence",
+                    normalized_test_name="최종확인시험",
+                    title="최종확인시험",
+                    text="80% 이상이어야 한다.",
+                )
+            ]
+
+    record = _record(
+        2,
+        batch_id="LOT-A",
+        batch_evidence={
+            "source_kind": "explicit_table_column",
+            "label": "제조번호",
+            "quote": "제조번호 LOT-A",
+        },
+    )
+
+    groups, _audit = build_permit_groups([record], FuzzyStore())
+
+    assert groups[0].candidate_evidence_ids == ("fuzzy-evidence",)
+    assert groups[0].compatible_test_keys == ("확인시험",)
+
+
 def test_permit_candidate_search_uses_identity_not_submitted_result_text():
     class IdentityOnlyStore:
         def search(self, record, top_k=12):

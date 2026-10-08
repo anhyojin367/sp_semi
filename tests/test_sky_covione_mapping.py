@@ -8,6 +8,7 @@ from sp_app import (
     _map_unknown_sky_covione_product,
     _version_gate,
 )
+from sp_pdf_judger.permit_catalog import resolve_permits
 
 
 @pytest.mark.parametrize(
@@ -29,6 +30,19 @@ def test_unknown_dongkook_sky_m_product_maps_to_sky_covione():
         )
         == "스카이코비원멀티주"
     )
+
+
+def test_unknown_dongkook_sky_m_mapping_does_not_change_company_policy_scope():
+    product = _map_unknown_sky_covione_product(
+        "동국바이오사이언스",
+        "제품명 미확인",
+        "SKY-M260001",
+    )
+
+    resolution = resolve_permits([], "동국바이오사이언스", product)
+
+    assert resolution.policy is None
+    assert resolution.paths == ()
 
 
 def _document(*, company="동국바이오사이언스", product="스카이코비원멀티주", version="v1.2"):
