@@ -3,12 +3,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 import fitz
 
@@ -20,11 +23,15 @@ except Exception:  # pragma: no cover - availability differs by host
 from .utils import clean_text
 
 
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 2
 OCR_LANGUAGE = "kor+eng"
 OCR_RENDER_DPI = 180
+WINDOWS_OCR_TIMEOUT_SECONDS = 180
+TESSERACT_OCR_TIMEOUT_SECONDS = 180
+TESSERACT_VERSION_TIMEOUT_SECONDS = 10
 _HANGUL_RE = re.compile(r"[가-힣]")
 _MOJIBAKE_RE = re.compile(r"(?:[\uFFFD]{2,}|[ÃÂâ][^\s]{1,3})")
+_CID_MARKER_RE = re.compile(r"\(cid:\d+\)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -38,6 +45,8 @@ def looks_corrupt_permit_text(text: str) -> bool:
     """Return whether PDF-native text is implausible for a Korean permit."""
     value = clean_text(text)
     if not value:
+        return True
+    if _CID_MARKER_RE.search(value):
         return True
 
     replacement_ratio = value.count("\uFFFD") / len(value)
@@ -57,6 +66,11 @@ def _is_usable_korean_text(text: str) -> bool:
     return bool(_HANGUL_RE.search(value)) and not looks_corrupt_permit_text(value)
 
 
+def _is_usable_ocr_text(text: str) -> bool:
+    value = clean_text(text)
+    return bool(re.search(r"[0-9A-Za-z가-힣]", value)) and not looks_corrupt_permit_text(value)
+
+
 def select_page_text(native: str, ocr: str) -> tuple[str, str]:
     if not looks_corrupt_permit_text(native):
         return clean_text(native), "native"
@@ -71,6 +85,69 @@ def _pdf_sha256(pdf_path: Path) -> str:
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _windows_ocr_helper_path() -> Path:
+    return Path(__file__).resolve().parents[1] / "scripts" / "windows_ocr_images.ps1"
+
+
+def _resolve_tesseract_executable() -> str | None:
+    if pytesseract is None:
+        return None
+    command = str(
+        getattr(getattr(pytesseract, "pytesseract", None), "tesseract_cmd", "")
+        or "tesseract"
+    )
+    command_path = Path(command)
+    if command_path.is_file():
+        return str(command_path.resolve())
+    return shutil.which(command)
+
+
+def _probe_tesseract_version(executable: str) -> str | None:
+    try:
+        result = subprocess.run(
+            [str(executable), "--version"],
+            shell=False,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=TESSERACT_VERSION_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode:
+        return None
+    output = result.stdout or result.stderr or ""
+    return next((line.strip() for line in output.splitlines() if line.strip()), None)
+
+
+@lru_cache(maxsize=1)
+def ocr_runtime_identity() -> dict[str, object]:
+    """Return stable OCR implementation details used by extraction cache identity."""
+    helper = _windows_ocr_helper_path()
+    helper_sha256 = _pdf_sha256(helper) if helper.is_file() else None
+
+    tesseract_executable = _resolve_tesseract_executable()
+    tesseract_version = (
+        _probe_tesseract_version(tesseract_executable)
+        if tesseract_executable
+        else None
+    )
+
+    return {
+        "language": OCR_LANGUAGE,
+        "render_dpi": OCR_RENDER_DPI,
+        "windows_timeout_seconds": WINDOWS_OCR_TIMEOUT_SECONDS,
+        "tesseract_timeout_seconds": TESSERACT_OCR_TIMEOUT_SECONDS,
+        "tesseract_version_timeout_seconds": TESSERACT_VERSION_TIMEOUT_SECONDS,
+        "windows_helper_sha256": helper_sha256,
+        "windows_platform_version": platform.version() if os.name == "nt" else None,
+        "tesseract_executable": tesseract_executable,
+        "tesseract_version": tesseract_version,
+    }
 
 
 def _cache_root() -> Path:
@@ -115,7 +192,8 @@ def _read_cache(cache_path: Path, pdf_sha256: str, page_count: int) -> list[Perm
             ):
                 return None
             if (source == "unreadable" and text) or (
-                source != "unreadable" and not clean_text(text)
+                source != "unreadable"
+                and (not clean_text(text) or looks_corrupt_permit_text(text))
             ):
                 return None
             pages.append(PermitPageText(page_number=page_number, text=text, source=source))
@@ -154,7 +232,7 @@ def _render_corrupt_pages(pdf_path: Path, page_numbers: list[int], image_dir: Pa
 def _run_windows_ocr(image_dir: Path) -> tuple[dict[int, str], list[str]]:
     if os.name != "nt":
         return {}, ["Windows Media OCR is unavailable on this platform"]
-    script = Path(__file__).resolve().parents[1] / "scripts" / "windows_ocr_images.ps1"
+    script = _windows_ocr_helper_path()
     if not script.exists():
         return {}, ["Windows OCR helper is missing"]
     try:
@@ -174,6 +252,7 @@ def _run_windows_ocr(image_dir: Path) -> tuple[dict[int, str], list[str]]:
             capture_output=True,
             text=True,
             encoding="utf-8",
+            timeout=WINDOWS_OCR_TIMEOUT_SECONDS,
         )
         payload = json.loads(result.stdout)
         if not isinstance(payload, dict) or not isinstance(payload.get("pages"), list):
@@ -187,18 +266,15 @@ def _run_windows_ocr(image_dir: Path) -> tuple[dict[int, str], list[str]]:
         if result.returncode:
             errors.append(f"Windows OCR helper exited with code {result.returncode}")
         return pages, errors
+    except subprocess.TimeoutExpired as exc:
+        return {}, [f"Windows OCR timed out after {exc.timeout} seconds"]
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         return {}, [f"Windows OCR failed: {exc}"]
 
 
 def _tesseract_is_available() -> bool:
-    if pytesseract is None:
-        return False
-    try:
-        pytesseract.get_tesseract_version()
-    except Exception:
-        return False
-    return True
+    executable = _resolve_tesseract_executable()
+    return bool(executable and _probe_tesseract_version(executable))
 
 
 def _run_tesseract_ocr(image_dir: Path) -> tuple[dict[int, str], list[str]]:
@@ -209,7 +285,11 @@ def _run_tesseract_ocr(image_dir: Path) -> tuple[dict[int, str], list[str]]:
     for image_path in sorted(image_dir.glob("page-*.png"), key=_page_number_from_image):
         page_number = _page_number_from_image(image_path)
         try:
-            pages[page_number] = pytesseract.image_to_string(str(image_path), lang=OCR_LANGUAGE)
+            pages[page_number] = pytesseract.image_to_string(
+                str(image_path),
+                lang=OCR_LANGUAGE,
+                timeout=TESSERACT_OCR_TIMEOUT_SECONDS,
+            )
         except Exception as exc:
             errors.append(f"Tesseract OCR failed for page {page_number}: {exc}")
     return pages, errors
@@ -222,6 +302,97 @@ def _page_number_from_image(image_path: Path) -> int:
 
 def _unreadable_errors(pages: list[PermitPageText]) -> list[str]:
     return [f"Permit OCR page {page.page_number} is unreadable" for page in pages if page.source == "unreadable"]
+
+
+def ocr_selected_pages(
+    pdf_path: Path,
+    page_numbers: Sequence[int],
+    ocr_mode: str = "auto",
+    *,
+    image_dir: Path | None = None,
+) -> tuple[list[PermitPageText], list[str]]:
+    """OCR exactly the requested one-based pages without inspecting native text."""
+    requested = sorted(
+        {
+            int(page_number)
+            for page_number in page_numbers
+            if isinstance(page_number, int)
+            and not isinstance(page_number, bool)
+            and page_number > 0
+        }
+    )
+    if not requested:
+        return [], []
+
+    normalized_mode = (ocr_mode or "auto").strip().lower()
+    allowed_modes = {"auto", "windows", "tesseract", "none", "native", "off"}
+    if normalized_mode not in allowed_modes:
+        raise ValueError(f"지원하지 않는 OCR 모드입니다: {ocr_mode}")
+    if normalized_mode in {"none", "native", "off"}:
+        pages = [PermitPageText(page_number, "", "unreadable") for page_number in requested]
+        return pages, _unreadable_errors(pages)
+
+    temporary_ocr_dir = None
+    if image_dir is None:
+        temporary_ocr_dir = tempfile.TemporaryDirectory(
+            prefix="sp-selected-page-ocr-",
+            ignore_cleanup_errors=True,
+        )
+        rendered_dir = Path(temporary_ocr_dir.name)
+    else:
+        rendered_dir = Path(image_dir)
+
+    ocr_by_page: dict[int, str] = {}
+    source_by_page: dict[int, str] = {}
+    errors: list[str] = []
+    try:
+        try:
+            _render_corrupt_pages(Path(pdf_path), requested, rendered_dir)
+        except Exception as exc:
+            errors.append(f"Could not render selected OCR pages: {exc}")
+        else:
+            if normalized_mode != "tesseract":
+                windows_pages, windows_errors = _run_windows_ocr(rendered_dir)
+                errors.extend(windows_errors)
+                for page_number in requested:
+                    if page_number in windows_pages:
+                        ocr_by_page[page_number] = windows_pages[page_number]
+                        source_by_page[page_number] = "windows_ocr"
+
+            fallback_numbers = [
+                page_number
+                for page_number in requested
+                if not _is_usable_ocr_text(ocr_by_page.get(page_number, ""))
+            ]
+            if fallback_numbers and normalized_mode in {"auto", "tesseract"}:
+                tesseract_pages, tesseract_errors = _run_tesseract_ocr(rendered_dir)
+                errors.extend(tesseract_errors)
+                for page_number in fallback_numbers:
+                    if page_number in tesseract_pages:
+                        ocr_by_page[page_number] = tesseract_pages[page_number]
+                        source_by_page[page_number] = "tesseract"
+    finally:
+        if temporary_ocr_dir is not None:
+            try:
+                temporary_ocr_dir.cleanup()
+            except OSError as exc:
+                errors.append(f"Could not cleanup selected OCR images: {exc}")
+
+    pages: list[PermitPageText] = []
+    for page_number in requested:
+        text = clean_text(ocr_by_page.get(page_number, ""))
+        if _is_usable_ocr_text(text):
+            pages.append(
+                PermitPageText(
+                    page_number,
+                    text,
+                    source_by_page.get(page_number, "windows_ocr"),
+                )
+            )
+        else:
+            pages.append(PermitPageText(page_number, "", "unreadable"))
+    errors.extend(_unreadable_errors(pages))
+    return pages, errors
 
 
 def extract_permit_page_texts(
@@ -258,7 +429,10 @@ def extract_permit_page_texts(
         if use_page_cache:
             image_dir = cache_path.parent
         else:
-            temporary_ocr_dir = tempfile.TemporaryDirectory(prefix="sp-permit-ocr-")
+            temporary_ocr_dir = tempfile.TemporaryDirectory(
+                prefix="sp-permit-ocr-",
+                ignore_cleanup_errors=True,
+            )
             image_dir = Path(temporary_ocr_dir.name)
         try:
             _render_corrupt_pages(pdf_path, corrupt_numbers, image_dir)
@@ -284,7 +458,10 @@ def extract_permit_page_texts(
                         source_by_page[page_number] = "tesseract"
         finally:
             if temporary_ocr_dir is not None:
-                temporary_ocr_dir.cleanup()
+                try:
+                    temporary_ocr_dir.cleanup()
+                except OSError as exc:
+                    errors.append(f"Could not cleanup permit OCR images: {exc}")
 
     pages: list[PermitPageText] = []
     for page_number, native in enumerate(native_pages, start=1):

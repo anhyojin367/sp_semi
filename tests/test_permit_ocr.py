@@ -38,6 +38,87 @@ def test_replacement_character_heavy_native_text_uses_ocr() -> None:
     assert select_page_text(native, ocr) == (ocr, "windows_ocr")
 
 
+def test_cid_marker_is_corrupt_text() -> None:
+    assert looks_corrupt_permit_text("시험결과 3.00 x 10(cid:2874) cells/mL") is True
+
+
+def test_explicit_page_ocr_renders_only_requested_pages(
+    tmp_path: Path, monkeypatch
+) -> None:
+    pdf_path = tmp_path / "source.pdf"
+    pdf_path.write_bytes(b"fake")
+    rendered: list[list[int]] = []
+    monkeypatch.setattr(
+        permit_ocr,
+        "_render_corrupt_pages",
+        lambda _path, page_numbers, _image_dir: rendered.append(list(page_numbers)),
+    )
+    monkeypatch.setattr(
+        permit_ocr,
+        "_run_windows_ocr",
+        lambda _image_dir: (
+            {2: "시험결과 3.00 x 106 cells/mL", 10: "시험결과 3.20 x 108 PFU/mL"},
+            [],
+        ),
+    )
+
+    pages, errors = permit_ocr.ocr_selected_pages(
+        pdf_path,
+        [10, 2, 2],
+        image_dir=tmp_path / "images",
+    )
+
+    assert errors == []
+    assert rendered == [[2, 10]]
+    assert pages == [
+        permit_ocr.PermitPageText(2, "시험결과 3.00 x 106 cells/mL", "windows_ocr"),
+        permit_ocr.PermitPageText(10, "시험결과 3.20 x 108 PFU/mL", "windows_ocr"),
+    ]
+
+
+def test_selected_page_ocr_cleanup_error_does_not_hide_recovered_text(
+    tmp_path: Path, monkeypatch
+) -> None:
+    pdf_path = tmp_path / "source.pdf"
+    pdf_path.write_bytes(b"fake")
+
+    class CleanupFails:
+        name = str(tmp_path / "rendered")
+
+        def cleanup(self):
+            raise PermissionError("image is still in use")
+
+    monkeypatch.setattr(permit_ocr.tempfile, "TemporaryDirectory", lambda **_kwargs: CleanupFails())
+    monkeypatch.setattr(permit_ocr, "_render_corrupt_pages", lambda *_args: None)
+    monkeypatch.setattr(
+        permit_ocr,
+        "_run_windows_ocr",
+        lambda _image_dir: ({1: "시험결과 3.00 x 106 cells/mL"}, []),
+    )
+
+    pages, errors = permit_ocr.ocr_selected_pages(pdf_path, [1])
+
+    assert pages == [
+        permit_ocr.PermitPageText(1, "시험결과 3.00 x 106 cells/mL", "windows_ocr")
+    ]
+    assert any("cleanup" in error.lower() for error in errors)
+
+
+def test_windows_ocr_timeout_is_reported_without_raising(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        permit_ocr.subprocess,
+        "run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            subprocess.TimeoutExpired("powershell.exe", 180)
+        ),
+    )
+
+    pages, errors = permit_ocr._run_windows_ocr(tmp_path)
+
+    assert pages == {}
+    assert any("timed out" in error.lower() for error in errors)
+
+
 def test_valid_korean_native_text_does_not_use_ocr() -> None:
     native = "2.3.1.7. 확인시험 Component B 중간체원액에 대한 시험"
 
@@ -89,6 +170,87 @@ def test_valid_pdf_sha_cache_skips_ocr_on_second_extraction(
     assert len(calls) == 1
 
 
+def test_previous_schema_cid_cache_is_rebuilt(tmp_path: Path, monkeypatch) -> None:
+    pdf_path = tmp_path / "permit.pdf"
+    _blank_pdf(pdf_path)
+    monkeypatch.setenv("TEMP", str(tmp_path / "temp"))
+    monkeypatch.setattr(
+        permit_ocr,
+        "_native_page_texts",
+        lambda _path: ["시험결과 3.00 x 10(cid:2874) cells/mL"],
+    )
+    cache_path = permit_ocr._cache_path(pdf_path)
+    cache_path.parent.mkdir(parents=True)
+    cache_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "pdf_sha256": permit_ocr._pdf_sha256(pdf_path),
+                "pages": [{
+                    "page_number": 1,
+                    "text": "시험결과 3.00 x 10(cid:2874) cells/mL",
+                    "source": "native",
+                }],
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls: list[Path] = []
+
+    def windows_ocr(image_dir: Path):
+        calls.append(image_dir)
+        return ({1: "시험결과 3.00 x 106 cells/mL"}, [])
+
+    monkeypatch.setattr(permit_ocr, "_run_windows_ocr", windows_ocr)
+
+    pages, errors = extract_permit_page_texts(pdf_path)
+
+    assert errors == []
+    assert pages == [
+        permit_ocr.PermitPageText(1, "시험결과 3.00 x 106 cells/mL", "windows_ocr")
+    ]
+    assert len(calls) == 1
+    rebuilt = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert rebuilt["schema_version"] == permit_ocr.CACHE_SCHEMA_VERSION
+    assert rebuilt["schema_version"] > 1
+
+
+def test_current_schema_cid_cache_is_semantically_rejected(
+    tmp_path: Path, monkeypatch
+) -> None:
+    pdf_path = tmp_path / "permit.pdf"
+    _blank_pdf(pdf_path)
+    monkeypatch.setenv("TEMP", str(tmp_path / "temp"))
+    native = "시험결과 3.00 x 10(cid:2874) cells/mL"
+    monkeypatch.setattr(permit_ocr, "_native_page_texts", lambda _path: [native])
+    cache_path = permit_ocr._cache_path(pdf_path)
+    cache_path.parent.mkdir(parents=True)
+    cache_path.write_text(
+        json.dumps(
+            {
+                "schema_version": permit_ocr.CACHE_SCHEMA_VERSION,
+                "pdf_sha256": permit_ocr._pdf_sha256(pdf_path),
+                "pages": [{"page_number": 1, "text": native, "source": "native"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls: list[Path] = []
+
+    def windows_ocr(image_dir: Path):
+        calls.append(image_dir)
+        return ({1: "시험결과 3.00 x 106 cells/mL"}, [])
+
+    monkeypatch.setattr(permit_ocr, "_run_windows_ocr", windows_ocr)
+
+    pages, errors = extract_permit_page_texts(pdf_path)
+
+    assert errors == []
+    assert pages[0].source == "windows_ocr"
+    assert "106 cells/mL" in pages[0].text
+    assert len(calls) == 1
+
+
 def test_precomputed_sha_avoids_rehash_and_can_disable_legacy_page_cache(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -125,9 +287,9 @@ def test_precomputed_sha_avoids_rehash_and_can_disable_legacy_page_cache(
 def test_tesseract_uses_korean_and_english_language(monkeypatch, tmp_path: Path) -> None:
     image = tmp_path / "page-1.png"
     image.write_bytes(b"not decoded by the fake")
-    calls: list[tuple[str, str]] = []
+    calls: list[tuple[str, str, int]] = []
     fake = SimpleNamespace(
-        image_to_string=lambda path, lang: calls.append((path, lang)) or "한글 English",
+        image_to_string=lambda path, lang, timeout: calls.append((path, lang, timeout)) or "한글 English",
     )
     monkeypatch.setattr(permit_ocr, "pytesseract", fake)
     monkeypatch.setattr(permit_ocr, "_tesseract_is_available", lambda: True)
@@ -135,7 +297,26 @@ def test_tesseract_uses_korean_and_english_language(monkeypatch, tmp_path: Path)
     pages, errors = permit_ocr._run_tesseract_ocr(tmp_path)
 
     assert errors == [] and pages == {1: "한글 English"}
-    assert calls == [(str(image), "kor+eng")]
+    assert calls == [
+        (str(image), "kor+eng", permit_ocr.TESSERACT_OCR_TIMEOUT_SECONDS)
+    ]
+
+
+def test_tesseract_version_probe_uses_bounded_subprocess(monkeypatch) -> None:
+    calls: list[tuple[list[str], int]] = []
+
+    def bounded_run(command, **kwargs):
+        calls.append((command, kwargs["timeout"]))
+        return SimpleNamespace(returncode=0, stdout="tesseract 5.5.0\n leptonica", stderr="")
+
+    monkeypatch.setattr(permit_ocr.subprocess, "run", bounded_run)
+
+    version = permit_ocr._probe_tesseract_version("tesseract.exe")
+
+    assert version == "tesseract 5.5.0"
+    assert calls == [
+        (["tesseract.exe", "--version"], permit_ocr.TESSERACT_VERSION_TIMEOUT_SECONDS)
+    ]
 
 
 def test_malformed_cache_is_ignored_and_rebuilt(
@@ -234,18 +415,23 @@ def test_unusable_windows_text_falls_back_to_usable_tesseract(
 
 def test_tesseract_fallback_requests_korean_and_english(monkeypatch, tmp_path: Path) -> None:
     (tmp_path / "page-2.png").write_bytes(b"image")
-    calls: list[tuple[str, str]] = []
+    calls: list[tuple[str, str, int]] = []
     fake_tesseract = SimpleNamespace(
         get_tesseract_version=lambda: "test-version",
-        image_to_string=lambda image, lang: calls.append((image, lang)) or "혼합 text",
+        image_to_string=lambda image, lang, timeout: calls.append((image, lang, timeout)) or "혼합 text",
     )
     monkeypatch.setattr(permit_ocr, "pytesseract", fake_tesseract)
+    monkeypatch.setattr(permit_ocr, "_tesseract_is_available", lambda: True)
 
     pages, errors = permit_ocr._run_tesseract_ocr(tmp_path)
 
     assert errors == []
     assert pages == {2: "혼합 text"}
-    assert calls == [(str(tmp_path / "page-2.png"), "kor+eng")]
+    assert calls == [(
+        str(tmp_path / "page-2.png"),
+        "kor+eng",
+        permit_ocr.TESSERACT_OCR_TIMEOUT_SECONDS,
+    )]
 
 
 @pytest.mark.parametrize(

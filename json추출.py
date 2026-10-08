@@ -62,7 +62,13 @@ from typing import List, Dict, Any, Optional, Tuple
 
 import pdfplumber
 from sp_pdf_judger.extraction_runtime import (
-    extraction_backend, runtime_manifest, file_sha256, validate_extraction_report,
+    extraction_backend, runtime_manifest, file_sha256, sp_ocr_mode, validate_extraction_report,
+)
+from sp_pdf_judger.permit_ocr import ocr_selected_pages
+from sp_pdf_judger.sp_ocr import (
+    apply_cid_replacements,
+    has_corrupt_marker,
+    infer_scientific_cid_replacements,
 )
 
 # Keep redirected console output readable on Windows/Powershell when paths or
@@ -1287,11 +1293,15 @@ class BasePDFReader:
                 ordered_elements = []
                 words = page.extract_words(x_tolerance=2, y_tolerance=3, keep_blank_chars=False, use_text_flow=False) or []
                 source_text = " ".join(str(w.get("text", "")) for w in words)
+                native_unreadable = bool(re.search(r"\(cid:\d+\)|\ufffd", source_text))
                 self.page_audit.append({
                     "page": i, "word_count": len(words), "image_count": len(page.images),
-                    "unreadable": bool(re.search(r"\(cid:\d+\)|\ufffd", source_text)),
+                    "native_unreadable": native_unreadable,
+                    "unreadable": native_unreadable,
                     "image_only": not source_text.strip() and bool(page.images),
                     "vector_only": not source_text.strip() and bool(page.curves),
+                    "ocr_attempted": False,
+                    "ocr_recovered": False,
                 })
 
                 for tbl in page.find_tables():
@@ -1359,7 +1369,89 @@ class BasePDFReader:
         return pages
 
 
+def ocr_selected_sp_pages(
+    pdf_path: str | Path,
+    page_numbers: List[int],
+) -> Tuple[Dict[int, Tuple[str, str]], List[str]]:
+    pages, errors = ocr_selected_pages(
+        Path(pdf_path),
+        page_numbers,
+        ocr_mode=sp_ocr_mode(),
+    )
+    return (
+        {
+            page.page_number: (page.text, page.source)
+            for page in pages
+            if page.source != "unreadable" and page.text
+        },
+        errors,
+    )
+
+
 class PDFReader(BasePDFReader):
+    def _recover_unreadable_text_pages(self, pages: List[RawPage]) -> List[RawPage]:
+        unreadable_pages = [
+            int(audit["page"])
+            for audit in self.page_audit
+            if audit.get("unreadable")
+        ]
+        if not unreadable_pages:
+            return pages
+
+        ocr_by_page, errors = ocr_selected_sp_pages(self.pdf_path, unreadable_pages)
+        self.warnings.extend(errors)
+        pages_by_number = {page.page_num: page for page in pages}
+        audit_by_number = {int(audit["page"]): audit for audit in self.page_audit}
+
+        for page_number in unreadable_pages:
+            audit = audit_by_number[page_number]
+            audit["ocr_attempted"] = True
+            ocr_text, ocr_source = ocr_by_page.get(page_number, ("", "unreadable"))
+            if not ocr_text:
+                continue
+
+            page = pages_by_number[page_number]
+            replacements = infer_scientific_cid_replacements(
+                page.native_text,
+                ocr_text,
+            )
+            if not replacements:
+                continue
+
+            recovered_native = apply_cid_replacements(page.native_text, replacements)
+            if has_corrupt_marker(recovered_native):
+                continue
+
+            recovered_page_text = apply_cid_replacements(page.text, replacements)
+            recovered_element_texts = [
+                apply_cid_replacements(element.text, replacements)
+                if element.kind == "text"
+                else element.text
+                for element in page.ordered_elements
+            ]
+            structured_values = [recovered_page_text, *recovered_element_texts]
+            structured_values.extend(
+                str(cell or "")
+                for table in page.tables
+                for row in table
+                for cell in row
+            )
+            if any(has_corrupt_marker(value) for value in structured_values):
+                continue
+
+            page.text = recovered_page_text
+            for element, recovered_text in zip(
+                page.ordered_elements,
+                recovered_element_texts,
+            ):
+                if element.kind == "text":
+                    element.text = recovered_text
+
+            audit["unreadable"] = False
+            audit["ocr_recovered"] = True
+            audit["ocr_source"] = ocr_source
+        return pages
+
     def read(self) -> List[RawPage]:
         backend = extraction_backend()
         if backend == "hybrid":
@@ -1371,7 +1463,7 @@ class PDFReader(BasePDFReader):
                                    "검증용 SP_TABLE_BACKEND=pdfplumber를 명시하세요.") from exc
         pages = super().read()
         if backend == "pdfplumber":
-            return pages
+            return self._recover_unreadable_text_pages(pages)
         page_heights: Dict[int, float] = {}
         with fitz.open(self.pdf_path) as doc:
             for i, page in enumerate(doc, start=1):
@@ -1395,7 +1487,7 @@ class PDFReader(BasePDFReader):
             del tables
 
         if not by_page:
-            return pages
+            return self._recover_unreadable_text_pages(pages)
 
         for page in pages:
             tables_on_page = by_page.get(page.page_num)
@@ -1480,7 +1572,7 @@ class PDFReader(BasePDFReader):
             page.ordered_elements = kept_elements
             page.tables = new_tables
             page.text = "\n".join(e.text for e in kept_elements if e.kind == "text")
-        return pages
+        return self._recover_unreadable_text_pages(pages)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

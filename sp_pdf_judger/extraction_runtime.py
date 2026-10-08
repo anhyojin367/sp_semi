@@ -8,9 +8,12 @@ import os
 import platform
 from pathlib import Path
 
-EXTRACTION_VERSION = "portable-tables-v1"
+from .permit_ocr import ocr_runtime_identity
+
+
+EXTRACTION_VERSION = "portable-tables-v3-selective-sp-ocr"
 PACKAGES = ("pdfplumber", "pdfminer.six", "camelot-py", "opencv-python-headless",
-            "pymupdf", "pypdf", "pypdfium2", "numpy", "pandas")
+            "pymupdf", "pypdf", "pypdfium2", "numpy", "pandas", "pytesseract", "Pillow")
 
 
 def extraction_backend() -> str:
@@ -18,6 +21,15 @@ def extraction_backend() -> str:
     if backend not in {"hybrid", "pdfplumber"}:
         raise ValueError("SP_TABLE_BACKEND는 hybrid 또는 pdfplumber여야 합니다.")
     return backend
+
+
+def sp_ocr_mode() -> str:
+    mode = os.environ.get("SP_OCR_MODE", "auto").strip().lower()
+    if mode not in {"auto", "windows", "tesseract", "none", "native", "off"}:
+        raise ValueError(
+            "SP_OCR_MODE는 auto, windows, tesseract, none, native 또는 off여야 합니다."
+        )
+    return mode
 
 
 def runtime_manifest() -> dict:
@@ -28,6 +40,7 @@ def runtime_manifest() -> dict:
         except importlib.metadata.PackageNotFoundError:
             versions[name] = None
     return {"extraction_version": EXTRACTION_VERSION, "backend": extraction_backend(),
+            "sp_ocr_mode": sp_ocr_mode(), "ocr_runtime": ocr_runtime_identity(),
             "python": platform.python_version(), "platform": platform.system(), "packages": versions}
 
 
