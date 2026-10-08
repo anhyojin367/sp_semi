@@ -902,3 +902,215 @@ def test_malformed_group_response_fails_closed_without_a_second_call():
 
     assert (verdict.status, verdict.gate_path) == (HOLD_LABEL, "hold_without_llm")
     assert client.calls == 1
+
+
+def _semantic_group_inputs(
+    *,
+    group_id: str = "group-1",
+    evidence_id: str = "evidence-1",
+    condition_id: str = "condition-1",
+    fact_id: str = "fact-1",
+):
+    condition = _condition(
+        condition_id,
+        kind="unparsed",
+        operator=None,
+        value=None,
+        unit=None,
+        metric_key="unparsed",
+        evidence_id=evidence_id,
+        quote="예상되는 염기서열과 일치하여야 한다.",
+    )
+    fact = _fact(
+        fact_id,
+        numeric_value=None,
+        unit=None,
+        qualifier="fit",
+        value="예상되는 염기서열과 일치함",
+    )
+    group = replace(
+        _group(facts=(fact,), candidate_ids=(evidence_id,)),
+        group_id=group_id,
+    )
+    return group, condition, fact
+
+
+def test_prepare_group_performs_no_provider_call_and_returns_all_grounding_inputs():
+    group, condition, _fact_value = _semantic_group_inputs()
+    client = _FakeGroupClient(None)
+    engine = _engine(client)
+
+    prepared = engine.prepare_permit_group(
+        group,
+        {"evidence-1": (condition,)},
+    )
+
+    assert client.calls == 0
+    assert prepared.group is group
+    assert prepared.candidates == (_chunk(),)
+    assert prepared.conditions == (condition,)
+    assert tuple(item.condition_id for item in prepared.executions) == (
+        condition.condition_id,
+    )
+    assert prepared.gate.path == "ambiguous_llm"
+    assert prepared.immediate_verdict is None
+
+
+def test_prepare_returns_immediate_verdict_for_deterministic_and_structural_hold():
+    condition = _condition()
+    client = _FakeGroupClient(None)
+    engine = _engine(client)
+
+    deterministic = engine.prepare_permit_group(
+        _group(facts=(_fact(numeric_value=Decimal("79"), value="79%"),)),
+        {"evidence-1": (condition,)},
+    )
+    structural = engine.prepare_permit_group(
+        _group(blocker="batch_missing"),
+        {"evidence-1": (condition,)},
+    )
+
+    assert deterministic.gate.path == "deterministic"
+    assert deterministic.immediate_verdict is not None
+    assert deterministic.immediate_verdict.status == FAIL_LABEL
+    assert structural.gate.path == "hold_without_llm"
+    assert structural.immediate_verdict is not None
+    assert structural.immediate_verdict.status == HOLD_LABEL
+    assert client.calls == 0
+
+
+def test_resolve_valid_batch_item_matches_single_group_validator():
+    group, condition, fact = _semantic_group_inputs()
+    engine = _engine(_FakeGroupClient(None))
+    prepared = engine.prepare_permit_group(
+        group,
+        {"evidence-1": (condition,)},
+    )
+    response = _response((condition,), (fact,))
+
+    resolved = engine.resolve_prepared_permit_group(prepared, response)
+    direct = validate_group_response(
+        response,
+        group,
+        prepared.candidates,
+        prepared.conditions,
+        prepared.executions,
+    )
+
+    assert resolved == direct
+    assert (resolved.status, resolved.gate_path) == (
+        PASS_LABEL,
+        "ambiguous_llm",
+    )
+
+
+@pytest.mark.parametrize(
+    "foreign_field,expected_reason",
+    [
+        ("evidence", "candidate_invalid"),
+        ("condition", "condition_coverage_invalid"),
+        ("fact", "fact_id_invalid"),
+    ],
+)
+def test_cross_group_evidence_condition_or_fact_ids_hold_only_that_group(
+    foreign_field,
+    expected_reason,
+):
+    first_group, first_condition, first_fact = _semantic_group_inputs()
+    second_group, second_condition, second_fact = _semantic_group_inputs(
+        group_id="group-2",
+        evidence_id="evidence-2",
+        condition_id="condition-2",
+        fact_id="fact-2",
+    )
+    store = SimpleNamespace(
+        enabled=True,
+        chunks=[_chunk("evidence-1"), _chunk("evidence-2")],
+        extraction_errors=[],
+    )
+    engine = JudgeEngine(
+        SimpleNamespace(search=lambda *args, **kwargs: []),
+        llm_client=_FakeGroupClient(None),
+        permit_store=store,
+        permit_catalog_valid=True,
+    )
+    first = engine.prepare_permit_group(
+        first_group,
+        {"evidence-1": (first_condition,)},
+    )
+    second = engine.prepare_permit_group(
+        second_group,
+        {"evidence-2": (second_condition,)},
+    )
+    invalid = _response((first_condition,), (first_fact,))
+    if foreign_field == "evidence":
+        invalid = invalid.model_copy(
+            update={"selected_evidence_id": "evidence-2"}
+        )
+    elif foreign_field == "condition":
+        invalid = invalid.model_copy(
+            update={
+                "decisions": [
+                    invalid.decisions[0].model_copy(
+                        update={
+                            "condition_id": second_condition.condition_id,
+                            "quote": second_condition.quote,
+                        }
+                    )
+                ]
+            }
+        )
+    else:
+        invalid = invalid.model_copy(
+            update={
+                "decisions": [
+                    invalid.decisions[0].model_copy(
+                        update={"fact_ids": [second_fact.fact_id]}
+                    )
+                ]
+            }
+        )
+
+    rejected = engine.resolve_prepared_permit_group(first, invalid)
+    unaffected = engine.resolve_prepared_permit_group(
+        second,
+        _response(
+            (second_condition,),
+            (second_fact,),
+            evidence_id="evidence-2",
+        ),
+    )
+
+    assert (rejected.status, rejected.gate_path) == (
+        HOLD_LABEL,
+        "hold_without_llm",
+    )
+    assert expected_reason in rejected.reason
+    assert (unaffected.status, unaffected.gate_path) == (
+        PASS_LABEL,
+        "ambiguous_llm",
+    )
+
+
+def test_existing_single_group_wrapper_remains_compatible():
+    group, condition, fact = _semantic_group_inputs()
+    response = _response((condition,), (fact,))
+    client = _FakeGroupClient(response)
+    engine = _engine(client)
+
+    prepared = engine.prepare_permit_group(
+        group,
+        {"evidence-1": (condition,)},
+    )
+    expected = engine.resolve_prepared_permit_group(prepared, response)
+    actual = engine.judge_permit_group(
+        group,
+        {"evidence-1": (condition,)},
+    )
+
+    assert actual == expected
+    assert (actual.status, actual.gate_path) == (
+        PASS_LABEL,
+        "ambiguous_llm",
+    )
+    assert client.calls == 1

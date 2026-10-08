@@ -118,3 +118,52 @@ bridge.render_final_judgement_page(selected_doc=SimpleNamespace(path=Path("fake.
     assert not page.exception and len(page.error) == 1
     assert "42901" in page.error[0].value and "남은 API 호출을 중단" in page.error[0].value
     assert not page.metric and not page.success
+
+
+def test_batch_client_service_error_propagates(monkeypatch):
+    from sp_pdf_judger.llm import ClovaJudgeClient
+    from sp_pdf_judger.permit_group_batching import PermitGroupBatchRequest
+
+    calls = []
+
+    def fail(**kwargs):
+        calls.append(kwargs)
+        raise ClovaServiceError("rate_limit", 429, "42901")
+
+    monkeypatch.setattr("sp_pdf_judger.llm.request_structured_response", fail)
+    client = SimpleNamespace(
+        enabled=True,
+        client=object(),
+        model="test",
+        max_completion_tokens=1024,
+        call_count=0,
+        success_count=0,
+        last_error="",
+        permit_audit=[],
+    )
+    request = PermitGroupBatchRequest(
+        group_id="group-1",
+        payload={"group_id": "group-1"},
+        serialized_payload='{"group_id":"group-1"}',
+    )
+
+    with pytest.raises(ClovaServiceError) as failed:
+        ClovaJudgeClient.explain_permit_group_batch_once(
+            client,
+            requests=(request,),
+        )
+
+    assert failed.value.kind == "rate_limit"
+    assert failed.value.status_code == 429
+    assert failed.value.provider_code == "42901"
+    assert len(calls) == client.call_count == 1
+    assert client.success_count == 0
+    assert "ClovaServiceError" in client.last_error
+    assert "42901" not in client.last_error
+    assert client.permit_audit == [
+        {
+            "group_id": "group-1",
+            "event": "group_batch_request_failed",
+            "error_type": "ClovaServiceError",
+        }
+    ]

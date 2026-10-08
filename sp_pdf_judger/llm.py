@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal, Optional, Sequence
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, PrivateAttr
@@ -21,14 +21,17 @@ from .config import (
 )
 from .utils import clean_text
 from .permit_llm_protocol import (
+    GroundedGroupBatchResponse,
     GroundedGroupResponse,
     GroundedPermitResponse,
+    build_group_batch_prompt,
     build_group_prompt,
     build_prompt,
     grounded_verdict,
     parse_candidates,
     repair_contract,
 )
+from .permit_group_batching import PermitGroupBatchRequest
 
 
 class JudgeResponse(BaseModel):
@@ -90,6 +93,55 @@ class ClovaJudgeClient:
 
     def set_domain_detail_context(self, context: str | None) -> None:
         self.domain_detail_context = clean_text(context)
+
+    def explain_permit_group_batch_once(
+        self,
+        *,
+        requests: Sequence[PermitGroupBatchRequest],
+    ) -> GroundedGroupBatchResponse | None:
+        """Issue exactly one provider attempt for a nonempty group batch."""
+        requests = tuple(requests)
+        if not requests or not self.enabled or self.client is None:
+            return None
+
+        prompt = build_group_batch_prompt(requests)
+        try:
+            self.call_count += 1
+            result = request_structured_response(
+                client=self.client,
+                model=self.model,
+                prompt=prompt,
+                response_model=GroundedGroupBatchResponse,
+                max_completion_tokens=self.max_completion_tokens,
+                use_schema=True,
+                max_provider_attempts=1,
+            )
+        except Exception as exc:
+            error_type = type(exc).__name__
+            self.last_error = f"Permit group batch request failed: {error_type}"
+            self.permit_audit.extend(
+                {
+                    "group_id": request.group_id,
+                    "event": "group_batch_request_failed",
+                    "error_type": error_type,
+                }
+                for request in requests
+            )
+            print(f"[LLM_GROUP_BATCH_JUDGE_ERROR] {error_type}")
+            if isinstance(exc, ClovaServiceError):
+                raise
+            return None
+
+        self.success_count += 1
+        self.last_error = ""
+        self.permit_audit.extend(
+            {
+                "group_id": request.group_id,
+                "event": "group_batch_response_parsed",
+            }
+            for request in requests
+        )
+        return result
 
     def explain_permit_group_once(
         self,

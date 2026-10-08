@@ -30,7 +30,13 @@ def setup(monkeypatch, tmp_path):
     monkeypatch.setattr(bridge.tempfile, "gettempdir", lambda: str(tmp_path))
     monkeypatch.setattr(bridge, "_artifact_key", lambda *a: "key")
     monkeypatch.setattr(bridge, "resolve_domain_detail_profile", lambda *a: SimpleNamespace(fingerprint="detail", sources=[]))
-    monkeypatch.setattr(bridge, "resolve_permits", lambda *a: SimpleNamespace(paths=[], fingerprint="permit", policy=None, errors=[]))
+    monkeypatch.setattr(
+        bridge,
+        "resolve_permits",
+        lambda *a, **kw: SimpleNamespace(
+            paths=[], fingerprint="permit", policy=None, errors=[]
+        ),
+    )
     monkeypatch.setattr(bridge, "_attach_rule_regression_log", lambda *a: None)
     monkeypatch.setattr(bridge, "_remember_judgement_artifacts", lambda *a: None)
     monkeypatch.setattr(bridge, "_write_summary_csv_from_result", lambda result, path: path.write_text("new summary"))

@@ -55,6 +55,18 @@ class GroupVerdict:
 
 
 @dataclass(frozen=True)
+class PreparedPermitGroup:
+    """All trusted inputs needed to resolve one group after provider batching."""
+
+    group: PermitGroup
+    candidates: tuple[PermitChunk, ...]
+    conditions: tuple[PermitCondition, ...]
+    executions: tuple[ConditionExecution, ...]
+    gate: GateDecision
+    immediate_verdict: GroupVerdict | None
+
+
+@dataclass(frozen=True)
 class _Observation:
     """One consumable occurrence, anchored to exactly one source fact."""
 
@@ -1129,6 +1141,7 @@ __all__ = [
     "ConditionExecution",
     "GateDecision",
     "GroupVerdict",
+    "PreparedPermitGroup",
     "execute_permit_conditions",
     "classify_group",
     "validate_group_response",

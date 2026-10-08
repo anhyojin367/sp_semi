@@ -279,3 +279,116 @@ def test_group_client_propagates_provider_service_failure(monkeypatch):
     assert failed.value.provider_code == "42901"
     assert client.call_count == 1
     assert client.success_count == 0
+
+
+def _batch_requests(count=6):
+    import json
+
+    from sp_pdf_judger.permit_group_batching import PermitGroupBatchRequest
+
+    requests = []
+    for index in range(count):
+        group_id = f"group-{index + 1}"
+        payload = {"group_id": group_id}
+        requests.append(
+            PermitGroupBatchRequest(
+                group_id=group_id,
+                payload=payload,
+                serialized_payload=json.dumps(
+                    payload,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+            )
+        )
+    return tuple(requests)
+
+
+def test_batch_client_makes_one_provider_attempt_for_six_requests(monkeypatch):
+    from types import SimpleNamespace
+
+    from sp_pdf_judger.llm import ClovaJudgeClient
+
+    calls = []
+    response = GroundedGroupBatchResponse(items=[])
+    monkeypatch.setattr(
+        "sp_pdf_judger.llm.request_structured_response",
+        lambda **kwargs: calls.append(kwargs) or response,
+    )
+    client = SimpleNamespace(
+        enabled=True,
+        client=object(),
+        model="test",
+        max_completion_tokens=1024,
+        call_count=0,
+        success_count=0,
+        last_error="",
+        permit_audit=[],
+    )
+    requests = _batch_requests()
+
+    result = ClovaJudgeClient.explain_permit_group_batch_once(
+        client,
+        requests=requests,
+    )
+
+    assert result is response
+    assert len(calls) == client.call_count == client.success_count == 1
+    assert calls[0]["response_model"] is GroundedGroupBatchResponse
+    assert calls[0]["use_schema"] is True
+    assert calls[0]["max_provider_attempts"] == 1
+    assert [entry["group_id"] for entry in client.permit_audit] == [
+        request.group_id for request in requests
+    ]
+    assert all(
+        set(entry) <= {"group_id", "event", "error_type"}
+        and entry.get("event")
+        for entry in client.permit_audit
+    )
+
+
+def test_batch_client_generic_parse_failure_returns_none_without_retry(monkeypatch):
+    from types import SimpleNamespace
+
+    from sp_pdf_judger.llm import ClovaJudgeClient
+
+    calls = []
+    secret = "raw-provider-body-must-not-be-audited"
+
+    def fail(**kwargs):
+        calls.append(kwargs)
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr("sp_pdf_judger.llm.request_structured_response", fail)
+    client = SimpleNamespace(
+        enabled=True,
+        client=object(),
+        model="test",
+        max_completion_tokens=1024,
+        call_count=0,
+        success_count=0,
+        last_error="",
+        permit_audit=[],
+    )
+    requests = _batch_requests(2)
+
+    result = ClovaJudgeClient.explain_permit_group_batch_once(
+        client,
+        requests=requests,
+    )
+
+    assert result is None
+    assert len(calls) == client.call_count == 1
+    assert client.success_count == 0
+    assert "RuntimeError" in client.last_error
+    assert secret not in client.last_error
+    assert [entry["group_id"] for entry in client.permit_audit] == [
+        request.group_id for request in requests
+    ]
+    assert secret not in repr(client.permit_audit)
+    assert all(
+        entry.get("error_type") == "RuntimeError"
+        and set(entry) <= {"group_id", "event", "error_type"}
+        for entry in client.permit_audit
+    )

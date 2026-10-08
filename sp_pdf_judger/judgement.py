@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING, Mapping, Sequence
 
 from .config import FAIL_LABEL, HOLD_LABEL, PASS_LABEL
 from .criteria_parser import parse_criteria_text
@@ -12,6 +13,12 @@ from .rag import UcumRagStore
 from .schemas import Evaluation, ExtractedRecord
 from .unit_normalizer import ParsedMeasurement, parse_number_and_unit
 from .utils import clean_text
+
+if TYPE_CHECKING:
+    from .permit_group_judgement import GroupVerdict, PreparedPermitGroup
+    from .permit_grouping import PermitGroup
+    from .permit_llm_protocol import GroundedGroupResponse
+    from .permit_models import PermitCondition
 
 
 PASS_REASON_WORD = "검수합격"
@@ -2520,37 +2527,52 @@ class JudgeEngine:
                 return "permit_index_unusable"
         return None
 
-    def judge_permit_group(self, group, conditions_by_evidence_id):
-        """Judge one explicit stage/batch/test group against indexed permit IR.
+    @staticmethod
+    def _permit_group_hold(
+        group: PermitGroup,
+        reason_code: str,
+        *,
+        condition_ids=(),
+        evidence_ids=(),
+    ) -> GroupVerdict:
+        from .permit_group_judgement import GroupVerdict
 
-        This is an additive entry point for the indexed pipeline.  The legacy
-        ``judge_record`` path intentionally remains untouched until the grouped
-        pipeline is wired in a later task.
-        """
-        from .permit_group_judgement import (
-            GroupVerdict,
-            classify_group,
-            execute_permit_conditions,
-            validate_group_response,
+        return GroupVerdict(
+            status=HOLD_LABEL,
+            reason=f"허가서 그룹 근거를 확정할 수 없어 검수보류입니다. ({reason_code})",
+            source="permit_group_hold",
+            group_id=group.group_id,
+            gate_path="hold_without_llm",
+            condition_ids=tuple(condition_ids),
+            fact_ids=tuple(fact.fact_id for fact in group.facts),
+            evidence_ids=tuple(evidence_ids),
         )
 
-        def hold(reason_code: str, *, condition_ids=(), evidence_ids=()):
-            return GroupVerdict(
-                status=HOLD_LABEL,
-                reason=f"허가서 그룹 근거를 확정할 수 없어 검수보류입니다. ({reason_code})",
-                source="permit_group_hold",
-                group_id=group.group_id,
-                gate_path="hold_without_llm",
-                condition_ids=tuple(condition_ids),
-                fact_ids=tuple(fact.fact_id for fact in group.facts),
-                evidence_ids=tuple(evidence_ids),
-            )
+    def prepare_permit_group(
+        self,
+        group: PermitGroup,
+        conditions_by_evidence_id: Mapping[str, Sequence[PermitCondition]],
+    ) -> PreparedPermitGroup:
+        """Prepare trusted inputs without making a provider call."""
+        from .permit_group_judgement import (
+            GateDecision,
+            GroupVerdict,
+            PreparedPermitGroup,
+            classify_group,
+            execute_permit_conditions,
+        )
 
         store = self.permit_store
         candidate_ids = tuple(dict.fromkeys(group.candidate_evidence_ids))
         preflight_reason = self.permit_group_preflight_reason()
         if preflight_reason is not None:
-            return hold(preflight_reason, evidence_ids=candidate_ids)
+            gate = GateDecision("hold_without_llm", preflight_reason)
+            immediate = self._permit_group_hold(
+                group,
+                preflight_reason,
+                evidence_ids=candidate_ids,
+            )
+            return PreparedPermitGroup(group, (), (), (), gate, immediate)
 
         chunks_by_id = {
             clean_text(getattr(chunk, "evidence_id", "")): chunk
@@ -2586,19 +2608,41 @@ class JudgeEngine:
             folded = error.casefold()
             unreadable = re.match(r"^permit ocr page (\d+) is unreadable$", folded)
             if unreadable and int(unreadable.group(1)) in candidate_pages:
-                return hold(
+                gate = GateDecision(
+                    "hold_without_llm",
+                    "permit_candidate_page_unreadable",
+                )
+                immediate = self._permit_group_hold(
+                    group,
                     "permit_candidate_page_unreadable",
                     condition_ids=(condition.condition_id for condition in conditions),
                     evidence_ids=candidate_ids,
                 )
+                return PreparedPermitGroup(
+                    group,
+                    candidates,
+                    conditions,
+                    (),
+                    gate,
+                    immediate,
+                )
 
-        executions = execute_permit_conditions(conditions, group.facts)
+        executions = tuple(execute_permit_conditions(conditions, group.facts))
         gate = classify_group(group, candidates, conditions, executions)
         if gate.path == "hold_without_llm":
-            return hold(
+            immediate = self._permit_group_hold(
+                group,
                 gate.reason_code,
                 condition_ids=(execution.condition_id for execution in executions),
                 evidence_ids=(candidate.evidence_id for candidate in candidates),
+            )
+            return PreparedPermitGroup(
+                group,
+                candidates,
+                conditions,
+                executions,
+                gate,
+                immediate,
             )
 
         if gate.path == "deterministic":
@@ -2625,7 +2669,7 @@ class JudgeEngine:
                 status = PASS_LABEL
                 reason = "허가서의 모든 구조화 필수 조건을 충족하여 검수합격입니다."
 
-            return GroupVerdict(
+            immediate = GroupVerdict(
                 status=status,
                 reason=reason,
                 source="permit_group_deterministic",
@@ -2638,44 +2682,92 @@ class JudgeEngine:
                 evidence_ids=tuple(candidate.evidence_id for candidate in candidates),
             )
 
+            return PreparedPermitGroup(
+                group,
+                candidates,
+                conditions,
+                executions,
+                gate,
+                immediate,
+            )
+
+        return PreparedPermitGroup(
+            group,
+            candidates,
+            conditions,
+            executions,
+            gate,
+            None,
+        )
+
+    def resolve_prepared_permit_group(
+        self,
+        prepared: PreparedPermitGroup,
+        response: GroundedGroupResponse | None,
+        *,
+        missing_reason: str = "llm_response_unavailable",
+    ) -> GroupVerdict:
+        """Resolve one prepared group through the existing grounding validator."""
+        from .permit_group_judgement import validate_group_response
+
+        if prepared.immediate_verdict is not None:
+            return prepared.immediate_verdict
+        if response is None:
+            return self._permit_group_hold(
+                prepared.group,
+                missing_reason,
+                condition_ids=(
+                    execution.condition_id for execution in prepared.executions
+                ),
+                evidence_ids=(
+                    candidate.evidence_id for candidate in prepared.candidates
+                ),
+            )
+        try:
+            return validate_group_response(
+                response,
+                prepared.group,
+                prepared.candidates,
+                prepared.conditions,
+                prepared.executions,
+            )
+        except Exception:
+            return self._permit_group_hold(
+                prepared.group,
+                "llm_grounding_invalid",
+                condition_ids=(
+                    execution.condition_id for execution in prepared.executions
+                ),
+                evidence_ids=(
+                    candidate.evidence_id for candidate in prepared.candidates
+                ),
+            )
+
+    def judge_permit_group(self, group, conditions_by_evidence_id):
+        """Compatibility wrapper for one grouped permit judgement."""
+        prepared = self.prepare_permit_group(group, conditions_by_evidence_id)
+        if prepared.immediate_verdict is not None:
+            return prepared.immediate_verdict
+
         client = self.llm_client
         if client is None or not getattr(client, "enabled", False):
-            return hold(
-                "llm_unavailable",
-                condition_ids=(execution.condition_id for execution in executions),
-                evidence_ids=(candidate.evidence_id for candidate in candidates),
+            return self.resolve_prepared_permit_group(
+                prepared,
+                None,
+                missing_reason="llm_unavailable",
             )
         try:
             response = client.explain_permit_group_once(
-                group=group,
-                candidates=candidates,
-                conditions=conditions,
-                executions=executions,
+                group=prepared.group,
+                candidates=prepared.candidates,
+                conditions=prepared.conditions,
+                executions=prepared.executions,
             )
         except ClovaServiceError:
             raise
         except Exception:
             response = None
-        if response is None:
-            return hold(
-                "llm_response_unavailable",
-                condition_ids=(execution.condition_id for execution in executions),
-                evidence_ids=(candidate.evidence_id for candidate in candidates),
-            )
-        try:
-            return validate_group_response(
-                response,
-                group,
-                candidates,
-                conditions,
-                executions,
-            )
-        except Exception:
-            return hold(
-                "llm_grounding_invalid",
-                condition_ids=(execution.condition_id for execution in executions),
-                evidence_ids=(candidate.evidence_id for candidate in candidates),
-            )
+        return self.resolve_prepared_permit_group(prepared, response)
 
     def _search_rag_contexts(self, query: str, top_k: int = 9) -> list[str]:
         if self.rag_store is None:
