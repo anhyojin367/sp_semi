@@ -157,9 +157,12 @@ class PermitPdfStore:
         self.conditions = []
         self.raw_search_index = []
         self.index_diagnostics: list[dict[str, object]] = []
+        self._chunk_count_by_path: dict[Path, int] = {}
         for path in self.permit_pdf_paths:
             if path.exists() and path.suffix.lower() == ".pdf":
-                self.chunks.extend(self._load_pdf(path))
+                loaded_chunks = self._load_pdf(path)
+                self._chunk_count_by_path[path.resolve()] = len(loaded_chunks)
+                self.chunks.extend(loaded_chunks)
 
     @classmethod
     def from_page_texts(
@@ -241,6 +244,7 @@ class PermitPdfStore:
             policy=self.policy,
             builder=build_snapshot,
         )
+        snapshot = loaded.snapshot
         self.index_diagnostics.append(
             {
                 "source_file": pdf_path.name,
@@ -250,9 +254,9 @@ class PermitPdfStore:
                 "elapsed_ms": loaded.elapsed_ms,
                 "ocr_page_count": loaded.ocr_page_count,
                 "failure_code": loaded.failure_code,
+                "chunk_count": len(snapshot.chunks) if snapshot is not None else 0,
             }
         )
-        snapshot = loaded.snapshot
         if snapshot is None:
             code = loaded.failure_code or "unavailable"
             self.extraction_errors.append(f"Permit index {code} for {pdf_path.name}")
@@ -280,6 +284,10 @@ class PermitPdfStore:
         self.extraction_errors.extend(errors)
         return self._parse_page_texts(pages, pdf_path.name,
                                       pdf_sha256=file_sha256(pdf_path))
+
+    def chunk_count_for_path(self, pdf_path: Path) -> int:
+        """Return the load-local count without conflating duplicate basenames."""
+        return self._chunk_count_by_path.get(Path(pdf_path).resolve(), 0)
 
     def _split_page_into_sections(self, source_file: str, page_number: int, text: str) -> list[PermitChunk]:
         """Compatibility helper for callers that still split one physical page."""
@@ -460,6 +468,53 @@ class PermitPdfStore:
             names.discard("")
             for name in names:
                 self.search_aliases.setdefault(name, set()).update(names)
+
+    def activate_policy_context_compatibility(
+        self,
+    ) -> tuple[PermitPolicy | None, list[PermitChunk]] | None:
+        """Temporarily reproduce the pre-reuse PolicyContext permit store.
+
+        Before the indexed store was shared, direct explicit permits (which have
+        no catalog policy) were judged with legacy search and then reopened by
+        ``PolicyContext`` with the linked policy.  Reparse the already indexed
+        page text instead of reopening the PDF, and let the caller restore the
+        legacy state after document-wide policy evaluation.
+        """
+        if self.policy is not None or not self.source_documents:
+            return None
+        linked_policy = PermitPolicy("linked", True, True, True, "auto")
+        original_policy = self.policy
+        original_documents = self.source_documents
+        linked_chunks: list[PermitChunk] = []
+        try:
+            self.policy = linked_policy
+            # _parse_page_texts records the normalized source it parsed.  Keep
+            # those temporary parser writes away from the indexed source list.
+            self.source_documents = []
+            for document in original_documents:
+                linked_chunks.extend(
+                    self._parse_page_texts(
+                        document.pages,
+                        document.source_file,
+                        pdf_sha256=document.pdf_sha256,
+                    )
+                )
+        finally:
+            self.policy = original_policy
+            self.source_documents = original_documents
+        if not linked_chunks:
+            return None
+        state = (original_policy, self.chunks)
+        self.policy = linked_policy
+        self.chunks = linked_chunks
+        return state
+
+    def restore_policy_context_compatibility(
+        self,
+        state: tuple[PermitPolicy | None, list[PermitChunk]] | None,
+    ) -> None:
+        if state is not None:
+            self.policy, self.chunks = state
 
     def _same_test_candidate(self, left: str, right: str) -> bool:
         return bool(left and right and (left == right or right in self.search_aliases.get(left, set())))

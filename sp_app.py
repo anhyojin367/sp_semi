@@ -29,6 +29,7 @@ from sp_pdf_judger.review_presentation import COUNT_HELP
 from sp_simulation_jobs import get_simulation_job, forget_failed_simulation
 from sp_flowchart_data import simulation_structure_notice
 from sp_sim2_viewer import build_simulation_html as build_sim2_html
+from sp_judgement_versions import JUDGEMENT_CACHE_VERSION
 STORE_DIR = Path(os.getenv("SP_PDF_DIR", str(DEFAULT_STORE_DIR)))
 STATIC_PDF_DIR = Path("static") / "pdf_view"
 SYNC_INTERVAL_SECONDS = int(os.getenv("SP_GMAIL_SYNC_SECONDS", "120"))
@@ -42,7 +43,7 @@ GMAIL_CONFIRMATION_VERSION = "manual-gmail-confirm-20260602-v2"
 JUDGEMENT_STATUS_DIR = Path(__file__).resolve().parent / ".sp_judgement_status"
 JUDGEMENT_STATUS_INDEX = JUDGEMENT_STATUS_DIR / "status_index.json"
 APP_CACHE_VERSION = "sp-ui-cache-v112-readable-evidence"
-JUDGEMENT_STATUS_CACHE_VERSION = "sp-app-direct-bridge-v108-review-clarity"
+JUDGEMENT_STATUS_CACHE_VERSION = JUDGEMENT_CACHE_VERSION
 
 
 def _ensure_current_cache_version() -> None:

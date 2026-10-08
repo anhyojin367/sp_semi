@@ -16,7 +16,7 @@ from sp_pdf_judger.permit_catalog import PermitPolicy, ResolvedPermit, permit_ha
 from sp_pdf_judger.permit_ocr import PermitPageText
 from sp_pdf_judger.permit_pdf_store import PermitPdfStore
 from sp_pdf_judger.permit_source_ownership import PermitSourceDocument
-from sp_pdf_judger.schemas import ExtractedRecord
+from sp_pdf_judger.schemas import Evaluation, ExtractedRecord
 
 
 POLICY = PermitPolicy("sky", True, True, True, "auto", "deterministic_first")
@@ -216,6 +216,141 @@ def test_pipeline_run_passes_same_store_without_permit_reopen_or_alias_reconfigu
     assert aliases == [result.metadata["permit_search_aliases"]]
 
 
+def test_direct_pipeline_keeps_legacy_judge_then_linked_policy_search(
+    pipeline_env, monkeypatch,
+):
+    pipeline_env.resolution = _resolution([pipeline_env.permit], policy=None)
+    pipeline = _pipeline(pipeline_env)
+    record = ExtractedRecord(
+        order_idx=1,
+        record_type="test",
+        section_number="1.1",
+        section_title="원액",
+        test_name="확인시험",
+        criteria="생존율 80%",
+        result="적합",
+        page_start=1,
+        page_end=1,
+    )
+    permit_rule = policy_module.Rule(
+        id="DIRECT-COMPAT",
+        title="직접 연결 허가 비교",
+        instruction="허가서와 SP의 생존율을 비교한다.",
+        operation="permit_test",
+        selector={"type": "test", "test": "확인시험"},
+        params={
+            "permit_stage": ["원액"],
+            "permit_pattern": r"생존율[^0-9]*(80)%",
+            "sp_pattern": r"생존율[^0-9]*(80)%",
+            "sp_attribute": "criteria",
+        },
+    )
+    events = []
+
+    def judge(row):
+        candidates = pipeline.permit_store.search(row, top_k=12)
+        legacy_context = SimpleNamespace(
+            permit_store=pipeline.permit_store,
+            select=lambda _selector: [row],
+            evidence=lambda item: {"source": "sp", "page": item.page_start, "quote": item.criteria},
+        )
+        finding = policy_module.permit_test(permit_rule, legacy_context)
+        events.append((
+            "judge",
+            pipeline.permit_store.policy,
+            [chunk.text for chunk in candidates],
+            finding.status,
+        ))
+        return Evaluation(
+            order_idx=row.order_idx,
+            record_type=row.record_type,
+            section_number=row.section_number,
+            section_title=row.section_title,
+            test_name=row.test_name or "",
+            criteria=row.criteria,
+            result=row.result,
+            page_start=row.page_start,
+            page_end=row.page_end,
+            final_status="검수합격",
+            reason="legacy judge result",
+            source="legacy_probe",
+        )
+
+    def evaluate(context, _book):
+        candidates = context.permit_store.search(record, top_k=12)
+        finding = policy_module.permit_test(permit_rule, context)
+        events.append((
+            "policy",
+            context.permit_store.policy,
+            [chunk.text for chunk in candidates],
+            finding.status,
+        ))
+        return []
+
+    pipeline.judge_engine.judge_record = judge
+    monkeypatch.setattr(pipeline_module, "evaluate_policies", evaluate)
+    monkeypatch.setattr(
+        PermitPdfStore,
+        "__init__",
+        lambda *_args, **_kwargs: pytest.fail("pipeline run constructed a second permit store"),
+    )
+    static = SimpleNamespace(
+        pdf_path=pipeline_env.sp_pdf,
+        metadata={},
+        preview_image_path=None,
+        manufacturing_summary_page_numbers=[],
+        manufacturing_summary_image_paths=[],
+    )
+
+    result = pipeline.run(
+        pipeline_env.sp_pdf,
+        extracted_records=[record],
+        static_result=static,
+    )
+
+    assert [event[0] for event in events] == ["judge", "policy"]
+    assert events[0][1] is None
+    assert "생존율은 80% 이상" not in events[0][2][0]
+    assert events[0][3] == "HOLD"
+    assert events[1][1] == PermitPolicy("linked", True, True, True, "auto")
+    assert "생존율은 80% 이상" in events[1][2][0]
+    assert events[1][3] == "PASS"
+    assert result.evaluations[0].final_status == "검수합격"
+    assert result.evaluations[0].source == "legacy_probe"
+    assert pipeline.permit_store.policy is None
+    assert "생존율은 80% 이상" not in pipeline.permit_store.chunks[0].text
+
+
+def test_direct_pipeline_restores_legacy_store_when_policy_evaluation_raises(
+    pipeline_env, monkeypatch,
+):
+    pipeline_env.resolution = _resolution([pipeline_env.permit], policy=None)
+    pipeline = _pipeline(pipeline_env)
+    original_chunks = pipeline.permit_store.chunks
+    monkeypatch.setattr(
+        pipeline_module,
+        "evaluate_policies",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError("policy failed")),
+    )
+    static = SimpleNamespace(
+        pdf_path=pipeline_env.sp_pdf,
+        metadata={},
+        preview_image_path=None,
+        manufacturing_summary_page_numbers=[],
+        manufacturing_summary_image_paths=[],
+    )
+
+    with pytest.raises(RuntimeError, match="policy failed"):
+        pipeline.run(
+            pipeline_env.sp_pdf,
+            extracted_records=[],
+            static_result=static,
+        )
+
+    assert pipeline.permit_store.policy is None
+    assert pipeline.permit_store.chunks is original_chunks
+
+
 def test_target_metadata_has_sanitized_cold_and_warm_index_audit(pipeline_env):
     first = _pipeline(pipeline_env)
     second = _pipeline(pipeline_env)
@@ -256,26 +391,66 @@ def test_new_diagnostics_whitelist_fields_and_reduce_unsafe_failure(pipeline_env
     assert "api/429" not in json.dumps(audit) and "private response" not in json.dumps(audit)
 
 
-@pytest.mark.parametrize("hits, expected_hit", [([True, True], True), ([True, False], False)])
-def test_multiple_permits_keep_per_file_audit_and_aggregate_counts(pipeline_env, hits, expected_hit):
+@pytest.mark.parametrize(
+    "hits, schemas, expected_hit, expected_schema",
+    [([True, True], [2, 2], True, 2), ([True, False], [2, 3], False, None)],
+)
+def test_multiple_permits_keep_per_file_audit_and_aggregate_counts(
+    pipeline_env, hits, schemas, expected_hit, expected_schema,
+):
     pipeline = _pipeline(pipeline_env)
     pipeline.permit_store.index_diagnostics = [
         {"source_file": name, "cache_hit": hit, "key": key * 64,
-         "schema_version": 2, "elapsed_ms": elapsed, "ocr_page_count": ocr,
+         "schema_version": schema, "elapsed_ms": elapsed, "ocr_page_count": ocr,
          "failure_code": failure}
-        for name, hit, key, elapsed, ocr, failure in [
-            ("permit.pdf", hits[0], "a", 3, 1, None),
-            ("other.pdf", hits[1], "b", 5, 2, "build_failed"),
+        for name, hit, key, schema, elapsed, ocr, failure in [
+            ("permit.pdf", hits[0], "a", schemas[0], 3, 1, None),
+            ("other.pdf", hits[1], "b", schemas[1], 5, 2, "build_failed"),
         ]
     ]
     metadata = _run(pipeline, pipeline_env).metadata
     assert metadata["permit_index_cache_hit"] is expected_hit
     assert metadata["permit_index_key"] is None
-    assert metadata["permit_index_schema"] is None
+    assert metadata["permit_index_schema"] is expected_schema
     assert metadata["permit_index_elapsed_ms"] == 8
     assert metadata["permit_ocr_page_count"] == 3
     assert len(metadata["permit_index_diagnostics"]) == 2
     assert metadata["permit_index_diagnostics"][1]["failure_code"] == "build_failed"
+
+
+def test_identical_multi_permits_keep_per_file_counts_with_duplicate_basenames(
+    pipeline_env,
+):
+    first = pipeline_env.permit.parent / "one" / "permit.pdf"
+    second = pipeline_env.permit.parent / "two" / "permit.pdf"
+    first.parent.mkdir()
+    second.parent.mkdir()
+    first.write_bytes(b"identical permit bytes")
+    second.write_bytes(b"identical permit bytes")
+    pipeline_env.resolution = _resolution([first, second])
+
+    pipeline = _pipeline(pipeline_env)
+    metadata = _run(pipeline, pipeline_env).metadata
+    raw = pipeline.permit_store.index_diagnostics
+    per_file_chunk_count = len(pipeline.permit_store.chunks) // 2
+
+    assert len(pipeline_env.extraction_calls) == 1
+    assert len(raw) == 2
+    assert raw[0]["key"] == raw[1]["key"]
+    assert [entry["chunk_count"] for entry in raw] == [
+        per_file_chunk_count,
+        per_file_chunk_count,
+    ]
+    assert metadata["permit_index_key"] == raw[0]["key"]
+    assert metadata["permit_index_schema"] == index_module.PERMIT_INDEX_SCHEMA_VERSION
+    assert [entry["chunk_count"] for entry in metadata["permit_index_diagnostics"]] == [
+        per_file_chunk_count,
+        per_file_chunk_count,
+    ]
+    assert [entry["chunk_count"] for entry in metadata["permit_extraction_diagnostics"]] == [
+        per_file_chunk_count,
+        per_file_chunk_count,
+    ]
 
 
 def test_disabled_permit_metadata_has_empty_audit_not_vacuous_cache_hit(pipeline_env):

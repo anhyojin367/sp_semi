@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -123,6 +124,47 @@ def test_previous_aggregate_cache_version_cannot_be_reused(tmp_path):
     }))
     with pytest.raises(bridge.JudgementCacheError):
         bridge._read_judgement_cache(cache)
+
+
+def test_bridge_written_status_is_accepted_by_app_reader(monkeypatch, tmp_path):
+    status_dir = tmp_path / "status"
+    status_index = status_dir / "status_index.json"
+    monkeypatch.setattr(bridge, "JUDGEMENT_STATUS_DIR", status_dir)
+    monkeypatch.setattr(bridge, "JUDGEMENT_STATUS_INDEX", status_index)
+
+    pdf = tmp_path / "sp.pdf"
+    pdf.write_bytes(b"sample")
+    bridge._remember_judgement_artifacts({
+        "pdf_path": pdf,
+        "artifact_key": "artifact-key",
+        "summary_before_path": tmp_path / "missing-before.csv",
+        "summary_after_path": tmp_path / "missing-after.csv",
+        "rule_fingerprint": "rules-current",
+        "permit_fingerprint": "permit-current",
+        "detail_fingerprint": "detail-current",
+        "company": "회사",
+        "product": "제품",
+    })
+
+    index = json.loads(status_index.read_text(encoding="utf-8"))
+    doc = SimpleNamespace(path=pdf, company="회사", product="제품")
+    monkeypatch.setattr(app, "policy_fingerprint", lambda: "rules-current")
+    monkeypatch.setattr(app, "_related_permit_files", lambda _path: [])
+    monkeypatch.setattr(
+        app,
+        "resolve_submission_permits",
+        lambda *_args: SimpleNamespace(fingerprint="permit-current"),
+    )
+    monkeypatch.setattr(
+        app,
+        "resolve_domain_detail_profile",
+        lambda *_args: SimpleNamespace(fingerprint="detail-current"),
+    )
+
+    entry = app._status_record_for_doc(doc, index)
+
+    assert entry is not None
+    assert entry["cache_version"] == bridge.JUDGEMENT_CACHE_VERSION
 
 
 def test_pdf_product_field_takes_precedence_over_filename():

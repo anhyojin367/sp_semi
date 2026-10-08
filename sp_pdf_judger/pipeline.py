@@ -580,6 +580,11 @@ def _permit_index_metadata(store: PermitPdfStore) -> dict:
     for entry in getattr(store, "index_diagnostics", ()):
         source_file = Path(entry["source_file"]).name
         failure = entry["failure_code"]
+        chunk_count = entry.get("chunk_count")
+        if chunk_count is None:
+            chunk_count = sum(
+                chunk.source_file == source_file for chunk in store.chunks
+            )
         if failure is not None and not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", str(failure)):
             failure = "index_failure"
         diagnostics.append({
@@ -591,17 +596,25 @@ def _permit_index_metadata(store: PermitPdfStore) -> dict:
             "ocr_page_count": entry["ocr_page_count"],
             "failure_code": failure,
             "ocr_mode": store.policy.ocr_mode if store.policy is not None else "auto",
-            "chunk_count": sum(chunk.source_file == source_file for chunk in store.chunks),
+            "chunk_count": chunk_count,
         })
-    single = diagnostics[0] if len(diagnostics) == 1 else None
+    keys = {entry["key"] for entry in diagnostics}
+    schemas = {entry["schema_version"] for entry in diagnostics}
     return {
         "permit_index_diagnostics": diagnostics,
         "permit_index_cache_hit": all(entry["cache_hit"] for entry in diagnostics) if diagnostics else None,
-        "permit_index_key": single["key"] if single is not None else None,
-        "permit_index_schema": single["schema_version"] if single is not None else None,
+        "permit_index_key": next(iter(keys)) if len(keys) == 1 else None,
+        "permit_index_schema": next(iter(schemas)) if len(schemas) == 1 else None,
         "permit_index_elapsed_ms": sum(entry["elapsed_ms"] for entry in diagnostics),
         "permit_ocr_page_count": sum(entry["ocr_page_count"] for entry in diagnostics),
     }
+
+
+def _permit_chunk_count_for_path(store: PermitPdfStore, path: Path) -> int:
+    counter = getattr(store, "chunk_count_for_path", None)
+    if callable(counter):
+        return int(counter(path))
+    return sum(chunk.source_file == path.name for chunk in store.chunks)
 
 
 class DocumentJudgePipeline:
@@ -798,14 +811,27 @@ class DocumentJudgePipeline:
             ]
 
         next_order_idx = max((getattr(record, "order_idx", 0) for record in records), default=0) + 1
-        policy_context = PolicyContext(pdf_path, records,
-            self.permit_store.permit_pdf_paths, rule_product, self.llm_client,
-            comparison_bases=self.judge_engine.comparison_bases,
-            permit_authoritative=bool(self.judge_engine.permit_policy and self.judge_engine.permit_policy.authoritative),
-            permit_search_aliases=search_aliases, company=self.company,
-            permit_store=self.permit_store)
-        progress(f"시험 {len(test_records)}/{len(test_records)} 완료 · MD 정합성 검증")
-        policy_findings = evaluate_policies(policy_context, rule_book)
+        activate_policy_store = getattr(
+            self.permit_store, "activate_policy_context_compatibility", None
+        )
+        restore_policy_store = getattr(
+            self.permit_store, "restore_policy_context_compatibility", None
+        )
+        policy_store_state = (
+            activate_policy_store() if callable(activate_policy_store) else None
+        )
+        try:
+            policy_context = PolicyContext(pdf_path, records,
+                self.permit_store.permit_pdf_paths, rule_product, self.llm_client,
+                comparison_bases=self.judge_engine.comparison_bases,
+                permit_authoritative=bool(self.judge_engine.permit_policy and self.judge_engine.permit_policy.authoritative),
+                permit_search_aliases=search_aliases, company=self.company,
+                permit_store=self.permit_store)
+            progress(f"시험 {len(test_records)}/{len(test_records)} 완료 · MD 정합성 검증")
+            policy_findings = evaluate_policies(policy_context, rule_book)
+        finally:
+            if callable(restore_policy_store):
+                restore_policy_store(policy_store_state)
         test_guard_audit = apply_policy_test_guards(evaluations, policy_findings)
         # Attach comparison provenance after vetoes, so a failure cannot erase it.
         for evaluation in evaluations:
@@ -891,9 +917,8 @@ class DocumentJudgePipeline:
                             if self.permit_resolution.policy is not None
                             else "auto"
                         ),
-                        "chunk_count": sum(
-                            chunk.source_file == path.name
-                            for chunk in self.permit_store.chunks
+                        "chunk_count": _permit_chunk_count_for_path(
+                            self.permit_store, path
                         ),
                     }
                     for path in self.permit_store.permit_pdf_paths
