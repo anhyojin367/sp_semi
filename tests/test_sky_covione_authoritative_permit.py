@@ -98,8 +98,9 @@ def test_model_cannot_inject_private_grounding_diagnostic():
 
 
 class _CapturingPermitStore:
-    def __init__(self, permit_pdf_paths=None, policy=None):
+    def __init__(self, permit_pdf_paths=None, policy=None, *, pdf_sha256_by_path=None):
         self.permit_pdf_paths = list(permit_pdf_paths or [])
+        self.pdf_sha256_by_path = pdf_sha256_by_path
         self.policy = policy
         self.chunks = []
         self.extraction_errors = []
@@ -166,10 +167,13 @@ def test_pipeline_scopes_authoritative_policy_to_exact_company_and_product(monke
     ]
     assert wrong_company.judge_engine.permit_policy is None
     assert wrong_company.permit_store.permit_pdf_paths == []
+    assert wrong_company.permit_store.pdf_sha256_by_path == {}
     assert wrong_product.judge_engine.permit_policy is None
     assert wrong_product.permit_store.permit_pdf_paths == []
+    assert wrong_product.permit_store.pdf_sha256_by_path == {}
     assert linked_non_target.permit_store.permit_pdf_paths == [explicit.resolve()]
     assert linked_non_target.judge_engine.permit_policy is None
+    assert set(linked_non_target.permit_store.pdf_sha256_by_path) == {explicit.resolve()}
 
 
 def test_bridge_cache_key_includes_resolved_permit_fingerprint(tmp_path):

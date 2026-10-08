@@ -26,6 +26,7 @@ import streamlit.components.v1 as components
 
 from sp_pdf_judger.domain_details import resolve_domain_detail_profile
 from sp_pdf_judger.permit_catalog import resolve_submission_permits as resolve_permits
+from sp_pdf_judger.permit_index import permit_evaluation_fingerprint
 from sp_pdf_judger.pipeline import DocumentJudgePipeline
 from sp_pdf_judger.clova_transport import ClovaServiceError, clova_request_context
 from sp_pdf_judger.permit_text_view import permit_view_for_result
@@ -185,7 +186,8 @@ def _artifact_key(
         f"{_file_sig(pdf_path)}::"
         f"{permit_sig}::"
         f"{csv_sig}::"
-        f"{company.strip()}::{product.strip()}::{detail_fingerprint}::{permit_fingerprint}::{policy_fingerprint()}"
+        f"{company.strip()}::{product.strip()}::{detail_fingerprint}::{permit_fingerprint}::{policy_fingerprint()}::"
+        f"{permit_evaluation_fingerprint()}"
     )
 
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]

@@ -19,7 +19,7 @@ from .extraction_runtime import read_extraction_report, validate_extraction_repo
 from .hierarchy import build_document_tree
 from .judgement import JudgeEngine
 from .llm import ClovaJudgeClient
-from .permit_catalog import ResolvedPermit, resolve_permits
+from .permit_catalog import ResolvedPermit, permit_hash_map, resolve_permits
 from .permit_pdf_store import PermitPdfStore
 from .preview import render_first_page
 from .rag import UcumRagStore
@@ -572,6 +572,38 @@ def _count_evaluation_statuses(evaluations):
     return passed, failed, held
 
 
+def _permit_index_metadata(store: PermitPdfStore) -> dict:
+    """Expose only the stable, path-free fields of the permit index audit."""
+    diagnostics = []
+    # Preserve compatibility with lightweight legacy/test stores that predate
+    # Task 3 and therefore have no durable-index diagnostics surface.
+    for entry in getattr(store, "index_diagnostics", ()):
+        source_file = Path(entry["source_file"]).name
+        failure = entry["failure_code"]
+        if failure is not None and not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", str(failure)):
+            failure = "index_failure"
+        diagnostics.append({
+            "source_file": source_file,
+            "cache_hit": entry["cache_hit"],
+            "key": entry["key"],
+            "schema_version": entry["schema_version"],
+            "elapsed_ms": entry["elapsed_ms"],
+            "ocr_page_count": entry["ocr_page_count"],
+            "failure_code": failure,
+            "ocr_mode": store.policy.ocr_mode if store.policy is not None else "auto",
+            "chunk_count": sum(chunk.source_file == source_file for chunk in store.chunks),
+        })
+    single = diagnostics[0] if len(diagnostics) == 1 else None
+    return {
+        "permit_index_diagnostics": diagnostics,
+        "permit_index_cache_hit": all(entry["cache_hit"] for entry in diagnostics) if diagnostics else None,
+        "permit_index_key": single["key"] if single is not None else None,
+        "permit_index_schema": single["schema_version"] if single is not None else None,
+        "permit_index_elapsed_ms": sum(entry["elapsed_ms"] for entry in diagnostics),
+        "permit_ocr_page_count": sum(entry["ocr_page_count"] for entry in diagnostics),
+    }
+
+
 class DocumentJudgePipeline:
     def __init__(
         self,
@@ -606,6 +638,7 @@ class DocumentJudgePipeline:
         self.permit_store = PermitPdfStore(
             active_permit_paths,
             policy=active_permit_policy,
+            pdf_sha256_by_path=permit_hash_map(self.permit_resolution) if permit_enabled else {},
         )
         self.judge_engine = JudgeEngine(
             self.rag_store,
@@ -769,7 +802,8 @@ class DocumentJudgePipeline:
             self.permit_store.permit_pdf_paths, rule_product, self.llm_client,
             comparison_bases=self.judge_engine.comparison_bases,
             permit_authoritative=bool(self.judge_engine.permit_policy and self.judge_engine.permit_policy.authoritative),
-            permit_search_aliases=search_aliases, company=self.company)
+            permit_search_aliases=search_aliases, company=self.company,
+            permit_store=self.permit_store)
         progress(f"시험 {len(test_records)}/{len(test_records)} 완료 · MD 정합성 검증")
         policy_findings = evaluate_policies(policy_context, rule_book)
         test_guard_audit = apply_policy_test_guards(evaluations, policy_findings)
@@ -848,6 +882,7 @@ class DocumentJudgePipeline:
                 "permit_fingerprint": self.permit_resolution.fingerprint,
                 "permit_resolution_errors": list(self.permit_resolution.errors),
                 "permit_extraction_errors": list(self.permit_store.extraction_errors),
+                **_permit_index_metadata(self.permit_store),
                 "permit_extraction_diagnostics": [
                     {
                         "path": str(path),

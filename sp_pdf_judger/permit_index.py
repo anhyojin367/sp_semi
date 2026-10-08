@@ -38,6 +38,20 @@ _SAFE_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 
+def permit_evaluation_fingerprint() -> str:
+    """Invalidate aggregate judgements when immutable permit semantics change."""
+    payload = {
+        "PERMIT_INDEX_SCHEMA_VERSION": PERMIT_INDEX_SCHEMA_VERSION,
+        "OCR_IMPLEMENTATION_VERSION": OCR_IMPLEMENTATION_VERSION,
+        "PERMIT_PARSER_SCHEMA_VERSION": PERMIT_PARSER_SCHEMA_VERSION,
+        "CONDITION_PARSER_SCHEMA_VERSION": CONDITION_PARSER_SCHEMA_VERSION,
+    }
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 class _SourceChangedDuringBuild(RuntimeError):
     pass
 

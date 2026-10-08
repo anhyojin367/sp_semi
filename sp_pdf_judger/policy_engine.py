@@ -288,7 +288,8 @@ class RuleBook:
 
 class PolicyContext:
     def __init__(self, pdf_path, records, permit_paths=(), product="", llm=None, *,
-                 comparison_bases=None, permit_authoritative=False, permit_search_aliases=(), company=""):
+                 comparison_bases=None, permit_authoritative=False, permit_search_aliases=(), company="",
+                 permit_store: PermitPdfStore | None = None):
         self.pdf_path = Path(pdf_path)
         self.records = records
         self.product = product
@@ -298,6 +299,14 @@ class PolicyContext:
         self.permit_authoritative = permit_authoritative
         with fitz.open(pdf_path) as doc:
             self.pages = [(i + 1, page.get_text()) for i, page in enumerate(doc)]
+        if permit_store is not None:
+            self.permit_store = permit_store
+            self.permit_pages = [
+                (Path(document.source_file).name, page_number, text)
+                for document in permit_store.source_documents
+                for page_number, text in document.pages
+            ]
+            return
         self.permit_pages = []
         for path in permit_paths:
             try:

@@ -103,6 +103,28 @@ def test_final_page_cannot_present_api_failure_as_document_holds(monkeypatch, tm
     assert len(errors) == 1 and "CLOVA" in errors[0] and "재시도" in errors[0]
 
 
+def test_aggregate_cache_key_changes_with_permit_evaluation_schema(monkeypatch, tmp_path):
+    pdf = tmp_path / "sp.pdf"
+    pdf.write_bytes(b"sample")
+    monkeypatch.setattr(bridge, "permit_evaluation_fingerprint", lambda: "permit-schema-one", raising=False)
+    before = bridge._artifact_key(pdf, [], None, "company", "product", "details", "resolved")
+    assert bridge._artifact_key(pdf, [], None, "company", "product", "details", "resolved") == before
+    monkeypatch.setattr(bridge, "permit_evaluation_fingerprint", lambda: "permit-schema-two")
+    assert bridge._artifact_key(pdf, [], None, "company", "product", "details", "resolved") != before
+
+
+def test_previous_aggregate_cache_version_cannot_be_reused(tmp_path):
+    import pickle
+
+    cache = tmp_path / "old.pickle"
+    cache.write_bytes(pickle.dumps({
+        "cache_version": "sp-app-direct-bridge-v104-20260929-negative-result",
+        "after_result": SimpleNamespace(metadata={}),
+    }))
+    with pytest.raises(bridge.JudgementCacheError):
+        bridge._read_judgement_cache(cache)
+
+
 def test_pdf_product_field_takes_precedence_over_filename():
     assert app._extract_product("제 품 명\n다른제품주\n제조번호\n123", "스카이코비원.pdf") == "다른제품주"
 
