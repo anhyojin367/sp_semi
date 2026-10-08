@@ -251,6 +251,11 @@ def find_test_name_column(columns: list[str]) -> int | None:
     return find_column_index(columns, {"시험명", "항목", "검사항목", "시험항목"})
 
 
+def find_batch_column(columns: list[str]) -> int | None:
+    """Return only an exact primary batch column, never a qualified lot."""
+    return find_column_index(columns, {"제조번호", "배치번호", "로트번호", "Lot No."})
+
+
 def looks_transposed_result_table(table: ParsedTable) -> bool:
     """
     전치형 시험결과 표 감지.
@@ -875,6 +880,7 @@ def expand_table_record_to_test_records(
     rows = table.rows
     result_idx = find_result_column(columns)
     test_idx = find_test_name_column(columns)
+    batch_idx = find_batch_column(columns)
 
     if result_idx is None or test_idx is None:
         return [record]
@@ -945,6 +951,20 @@ def expand_table_record_to_test_records(
         new_record["criteria"] = criteria
         new_record["result"] = result
         new_record["remarks"] = " / ".join(remarks) if remarks else record.get("remarks")
+        if batch_idx is not None:
+            batch_value = values[batch_idx] if batch_idx < len(values) else ""
+            batch_value = clean_cell(batch_value)
+            new_record["batch_id"] = batch_value or None
+            new_record["batch_evidence"] = (
+                {
+                    "source_kind": "explicit_table_column",
+                    "label": columns[batch_idx],
+                    "quote": f"{columns[batch_idx]}: {batch_value}",
+                    "row_index": row_index,
+                }
+                if batch_value
+                else None
+            )
         new_record["raw_text"] = "\n".join(
             part
             for part in [

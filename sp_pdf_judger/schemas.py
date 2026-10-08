@@ -40,6 +40,8 @@ class ExtractedRecord:
     controls: list[dict[str, Any]] = field(default_factory=list)
     normalized_text: Optional[str] = None
     ocr_suspect: bool = False
+    batch_id: Optional[str] = None
+    batch_evidence: Optional[dict[str, Any]] = None
 
 
 @dataclass

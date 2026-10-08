@@ -2495,8 +2495,10 @@ class JudgeEngine:
         """Serialize the complete SP record for an authoritative permit call."""
         parts: list[str] = []
         for name, value in vars(record).items():
-            if name == "pdf_name":
-                continue  # File naming is neither a test criterion nor product evidence.
+            if name in {"pdf_name", "batch_id", "batch_evidence"}:
+                # File naming and grouping metadata are neither test criteria nor
+                # product evidence.  Keep the legacy provider prompt unchanged.
+                continue
             if value is None or value == "" or value == [] or value == {}:
                 continue
             parts.append(f"{name}: {value}")

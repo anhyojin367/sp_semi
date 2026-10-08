@@ -6,6 +6,7 @@ from sp_pdf_judger.config import FAIL_LABEL, HOLD_LABEL, PASS_LABEL
 from sp_pdf_judger.judgement import JudgeEngine, _parse_result_table, _parse_structured_result_table_from_record
 from sp_pdf_judger.manufacturing_stage_ui import _build_stage_test_summary_map
 from sp_pdf_judger.schemas import Evaluation, ExtractedRecord, ProcessingResult, Summary
+from sp_pdf_judger.sp_table_result_generalizer import expand_table_record_to_test_records
 
 
 def test_sequence_match_requirement_passes_without_gemini() -> None:
@@ -107,6 +108,47 @@ def test_structured_result_table_with_blank_first_header_keeps_method_rows() -> 
     assert [row["item_value"] for row in rows] == ["배양법", "NAT법"]
     assert rows[0]["display_columns"] == ["시험구분", "시험기간", "시험결과"]
     assert rows[0]["display_values"]["시험구분"] == "배양법"
+
+
+def test_table_expansion_carries_only_exact_explicit_batch_column() -> None:
+    parent = {
+        "record_type": "content",
+        "order_idx": 10,
+        "section_title": "Component A 중간체원액에 대한 시험",
+        "controls": [{"lot_no": "CONTROL-LOT"}],
+        "result_table": {
+            "columns": ["시험명", "시험방법", "Lot No.", "시험결과"],
+            "rows": [["확인시험", "Dot Blot", "ROW-LOT-1", "적합"]],
+        },
+    }
+
+    expanded = expand_table_record_to_test_records(parent, has_permit=True)
+
+    assert len(expanded) == 1
+    assert expanded[0]["batch_id"] == "ROW-LOT-1"
+    assert expanded[0]["batch_evidence"] == {
+        "source_kind": "explicit_table_column",
+        "label": "Lot No.",
+        "quote": "Lot No.: ROW-LOT-1",
+        "row_index": 1,
+    }
+
+
+def test_table_expansion_never_promotes_control_or_qualified_batch_column() -> None:
+    for columns, row in [
+        (["시험명", "시험결과"], ["확인시험", "적합"]),
+        (["시험명", "양성대조군 제조번호", "시험결과"], ["확인시험", "CONTROL-COL", "적합"]),
+    ]:
+        parent = {
+            "record_type": "content",
+            "order_idx": 10,
+            "section_title": "Component A 중간체원액에 대한 시험",
+            "controls": [{"lot_no": "CONTROL-LOT"}],
+            "result_table": {"columns": columns, "rows": [row]},
+        }
+        expanded = expand_table_record_to_test_records(parent, has_permit=True)
+        assert expanded[0].get("batch_id") is None
+        assert expanded[0].get("batch_evidence") is None
 
 
 def test_external_adventitious_agent_table_judges_all_rows() -> None:

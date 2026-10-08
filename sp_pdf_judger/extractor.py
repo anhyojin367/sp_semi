@@ -43,6 +43,8 @@ def _record_from_dict(d: dict, order_idx: int) -> ExtractedRecord:
         controls=d.get("controls") or [],
         normalized_text=d.get("normalized_text"),
         ocr_suspect=bool(d.get("ocr_suspect", False)),
+        batch_id=d.get("batch_id"),
+        batch_evidence=d.get("batch_evidence"),
     )
 
 
