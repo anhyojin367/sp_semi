@@ -20,6 +20,11 @@ from .hierarchy import build_document_tree
 from .judgement import JudgeEngine
 from .llm import ClovaJudgeClient
 from .permit_catalog import ResolvedPermit, permit_hash_map, resolve_permits
+from .permit_group_batching import (
+    index_group_batch_response,
+    make_group_batch_request,
+    partition_group_batch_requests,
+)
 from .permit_grouping import build_permit_groups
 from .permit_pdf_store import PermitPdfStore
 from .preview import render_first_page
@@ -822,82 +827,16 @@ def _judge_deterministic_first_tests(
 
     calls_before = int(getattr(pipeline.llm_client, "call_count", 0) or 0)
     evaluations_by_position: dict[int, Evaluation] = {}
-    group_audit: list[dict] = []
+    group_audit: list[dict | None] = [None] * len(groups)
     path_counts = {
         "deterministic": 0,
         "ambiguous_llm": 0,
         "hold_without_llm": 0,
+        "primary_fallback": 0,
     }
-    for group, source_audit in zip(groups, grouping_audit):
-        record_positions = tuple(
-            group.record_positions
-            or tuple(source_audit.get("record_positions", ()))
-        )
-        preflight_reason = pipeline.judge_engine.permit_group_preflight_reason()
-        if (
-            not group.candidate_evidence_ids
-            and group.blocker_code is None
-            and preflight_reason is None
-        ):
-            path_counts["primary_fallback"] = (
-                path_counts.get("primary_fallback", 0) + 1
-            )
-            primary_status = (
-                primary_by_position[record_positions[0]].final_status
-                if record_positions
-                and record_positions[0] in primary_by_position
-                else HOLD_LABEL
-            )
-            primary_source = (
-                primary_by_position[record_positions[0]].source
-                if record_positions
-                and record_positions[0] in primary_by_position
-                else "permit_group_hold"
-            )
-            group_audit.append({
-                "group_id": group.group_id,
-                "record_positions": list(record_positions),
-                "status": primary_status,
-                "path": "primary_fallback",
-                "source": primary_source,
-                "condition_ids": [],
-                "fact_ids": [],
-                "evidence_ids": [],
-                "reason_code": "permit_candidate_not_found_primary",
-            })
-            for position in record_positions:
-                if (
-                    not isinstance(position, int)
-                    or position < 0
-                    or position >= len(records)
-                    or position not in test_position_set
-                    or position in evaluations_by_position
-                ):
-                    continue
-                evaluations_by_position[position] = _primary_not_found_evaluation(
-                    record=records[position],
-                    normalized_record=grouping_records[position],
-                    primary_evaluation=primary_by_position[position],
-                    group=group,
-                    record_position=position,
-                    result_alias=aliases_by_position.get(position),
-                )
-            continue
-        verdict = pipeline.judge_engine.judge_permit_group(
-            group,
-            condition_lookup,
-        )
-        path_counts[verdict.gate_path] += 1
-        group_audit.append({
-            "group_id": group.group_id,
-            "record_positions": list(record_positions),
-            "status": verdict.status,
-            "path": verdict.gate_path,
-            "source": verdict.source,
-            "condition_ids": list(verdict.condition_ids),
-            "fact_ids": list(verdict.fact_ids),
-            "evidence_ids": list(verdict.evidence_ids),
-        })
+    queued_groups = []
+
+    def fan_out_verdict(group, record_positions, verdict) -> None:
         for position in record_positions:
             if (
                 not isinstance(position, int)
@@ -916,6 +855,172 @@ def _judge_deterministic_first_tests(
                 record_position=position,
                 result_alias=aliases_by_position.get(position),
             )
+
+    def record_verdict(
+        group_index: int,
+        group,
+        record_positions,
+        verdict,
+        *,
+        classification_path: str,
+    ) -> None:
+        group_audit[group_index] = {
+            "group_id": group.group_id,
+            "record_positions": list(record_positions),
+            "status": verdict.status,
+            "path": classification_path,
+            "source": verdict.source,
+            "condition_ids": list(verdict.condition_ids),
+            "fact_ids": list(verdict.fact_ids),
+            "evidence_ids": list(verdict.evidence_ids),
+        }
+        fan_out_verdict(group, record_positions, verdict)
+
+    for group_index, (group, source_audit) in enumerate(
+        zip(groups, grouping_audit)
+    ):
+        record_positions = tuple(
+            group.record_positions
+            or tuple(source_audit.get("record_positions", ()))
+        )
+        preflight_reason = pipeline.judge_engine.permit_group_preflight_reason()
+        if (
+            not group.candidate_evidence_ids
+            and group.blocker_code is None
+            and preflight_reason is None
+        ):
+            path_counts["primary_fallback"] += 1
+            primary_status = (
+                primary_by_position[record_positions[0]].final_status
+                if record_positions
+                and record_positions[0] in primary_by_position
+                else HOLD_LABEL
+            )
+            primary_source = (
+                primary_by_position[record_positions[0]].source
+                if record_positions
+                and record_positions[0] in primary_by_position
+                else "permit_group_hold"
+            )
+            group_audit[group_index] = {
+                "group_id": group.group_id,
+                "record_positions": list(record_positions),
+                "status": primary_status,
+                "path": "primary_fallback",
+                "source": primary_source,
+                "condition_ids": [],
+                "fact_ids": [],
+                "evidence_ids": [],
+                "reason_code": "permit_candidate_not_found_primary",
+            }
+            for position in record_positions:
+                if (
+                    not isinstance(position, int)
+                    or position < 0
+                    or position >= len(records)
+                    or position not in test_position_set
+                    or position in evaluations_by_position
+                ):
+                    continue
+                evaluations_by_position[position] = _primary_not_found_evaluation(
+                    record=records[position],
+                    normalized_record=grouping_records[position],
+                    primary_evaluation=primary_by_position[position],
+                    group=group,
+                    record_position=position,
+                    result_alias=aliases_by_position.get(position),
+                )
+            continue
+
+        prepared = pipeline.judge_engine.prepare_permit_group(
+            group,
+            condition_lookup,
+        )
+        path_counts[prepared.gate.path] += 1
+        if prepared.immediate_verdict is not None:
+            record_verdict(
+                group_index,
+                group=group,
+                record_positions=record_positions,
+                verdict=prepared.immediate_verdict,
+                classification_path=prepared.gate.path,
+            )
+            continue
+        queued_groups.append(
+            (group_index, group, record_positions, prepared)
+        )
+
+    attempted_batch_sizes: list[int] = []
+    client = pipeline.llm_client
+    batch_method = getattr(client, "explain_permit_group_batch_once", None)
+    batch_client_available = bool(
+        client is not None
+        and getattr(client, "enabled", False)
+        and callable(batch_method)
+    )
+    if queued_groups and not batch_client_available:
+        for group_index, group, record_positions, prepared in queued_groups:
+            verdict = pipeline.judge_engine.resolve_prepared_permit_group(
+                prepared,
+                None,
+                missing_reason="llm_unavailable",
+            )
+            record_verdict(
+                group_index,
+                group,
+                record_positions,
+                verdict,
+                classification_path=prepared.gate.path,
+            )
+    elif queued_groups:
+        request_pairs = [
+            (
+                make_group_batch_request(
+                    group=prepared.group,
+                    candidates=prepared.candidates,
+                    conditions=prepared.conditions,
+                    executions=prepared.executions,
+                ),
+                (group_index, group, record_positions, prepared),
+            )
+            for group_index, group, record_positions, prepared in queued_groups
+        ]
+        queued_by_request_identity = {
+            id(request): queued for request, queued in request_pairs
+        }
+        batches = partition_group_batch_requests(
+            tuple(request for request, _queued in request_pairs)
+        )
+        for batch_index, batch in enumerate(batches, 1):
+            attempted_batch_sizes.append(len(batch))
+            progress(f"허가서 의미 판정 묶음 {batch_index}/{len(batches)}")
+            response = batch_method(requests=batch)
+            indexed = index_group_batch_response(batch, response)
+            for request in batch:
+                group_index, group, record_positions, prepared = (
+                    queued_by_request_identity[id(request)]
+                )
+                indexed_item = indexed.get(request.group_id)
+                if indexed_item is None:
+                    item_response = None
+                    missing_reason = "llm_batch_framing_invalid"
+                else:
+                    item_response = indexed_item.response
+                    missing_reason = (
+                        indexed_item.error_code or "llm_response_unavailable"
+                    )
+                verdict = pipeline.judge_engine.resolve_prepared_permit_group(
+                    prepared,
+                    item_response,
+                    missing_reason=missing_reason,
+                )
+                record_verdict(
+                    group_index,
+                    group,
+                    record_positions,
+                    verdict,
+                    classification_path=prepared.gate.path,
+                )
 
     # The grouping layer is expected to cover every test exactly once.  Close a
     # violated internal invariant to HOLD rather than dropping a displayed row.
@@ -956,9 +1061,11 @@ def _judge_deterministic_first_tests(
         "permit_group_raw_test_count": len(test_positions),
         "permit_group_count": len(groups),
         "permit_group_path_counts": path_counts,
+        "permit_group_batch_count": len(attempted_batch_sizes),
+        "permit_group_batch_sizes": attempted_batch_sizes,
         "permit_group_provider_calls": provider_calls,
         "permit_group_estimated_saved_calls": max(0, len(test_positions) - provider_calls),
-        "permit_group_audit": group_audit,
+        "permit_group_audit": [item for item in group_audit if item is not None],
     }
     return (
         [evaluations_by_position[position] for position in test_positions],

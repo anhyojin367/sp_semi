@@ -10,13 +10,17 @@ import pytest
 import fitz
 
 import sp_pdf_judger.pipeline as pipeline_module
+from sp_pdf_judger.clova_transport import ClovaServiceError
 from sp_pdf_judger.config import FAIL_LABEL, HOLD_LABEL, PASS_LABEL
 from sp_pdf_judger.hierarchy import build_document_tree
 from sp_pdf_judger.permit_catalog import PermitPolicy, ResolvedPermit
 from sp_pdf_judger.permit_llm_protocol import (
     GroundedConditionDecision,
+    GroundedGroupBatchResponse,
+    GroundedGroupBatchWireItem,
     GroundedGroupResponse,
 )
+from sp_pdf_judger.permit_grouping import BatchEvidence, PermitGroup, SPFact
 from sp_pdf_judger.permit_models import PermitChunk, PermitCondition
 from sp_pdf_judger.schemas import Evaluation, ExtractedRecord
 
@@ -132,11 +136,15 @@ class _GroupClient:
         self.last_error = ""
         self.permit_audit = []
         self.semantic_status = semantic_status
+        self.batch_sizes = []
+        self.batch_calls = 0
+        self.singleton_calls = 0
 
     def set_domain_detail_context(self, _context):
         return None
 
     def explain_permit_group_once(self, *, group, candidates, conditions, executions):
+        self.singleton_calls += 1
         self.call_count += 1
         self.success_count += 1
         self.permit_audit.append({"group_id": group.group_id, "event": "group_response_parsed"})
@@ -160,6 +168,52 @@ class _GroupClient:
             status=self.semantic_status,
             reason="provider text must not be persisted",
         )
+
+    def explain_permit_group_batch_once(self, *, requests):
+        requests = tuple(requests)
+        self.batch_calls += 1
+        self.batch_sizes.append(len(requests))
+        self.call_count += 1
+        self.success_count += 1
+        status = {
+            PASS_LABEL: "pass",
+            FAIL_LABEL: "fail",
+            HOLD_LABEL: "hold",
+        }[self.semantic_status]
+        items = []
+        for request in requests:
+            payload = request.payload
+            candidates = payload["candidates"]
+            conditions = payload["conditions"]
+            result_fact_ids = [
+                fact["fact_id"]
+                for fact in payload["facts"]
+                if fact["field"] == "result"
+            ]
+            items.append(
+                GroundedGroupBatchWireItem(
+                    group_id=request.group_id,
+                    selected_evidence_id=candidates[0]["evidence_id"],
+                    decisions=[
+                        GroundedConditionDecision(
+                            condition_id=condition["condition_id"],
+                            status=status,
+                            fact_ids=result_fact_ids if status != "hold" else [],
+                            quote=condition["quote"],
+                        ).model_dump()
+                        for condition in conditions
+                    ],
+                    status=self.semantic_status,
+                    reason="provider text must not be persisted",
+                )
+            )
+            self.permit_audit.append(
+                {
+                    "group_id": request.group_id,
+                    "event": "group_batch_response_parsed",
+                }
+            )
+        return GroundedGroupBatchResponse(items=items)
 
 
 def _record(order: int, result: str, *, batch: str | None = "LOT-A") -> ExtractedRecord:
@@ -307,6 +361,7 @@ def test_deterministic_group_fans_failure_to_every_member_without_llm(
         "deterministic": 1,
         "ambiguous_llm": 0,
         "hold_without_llm": 0,
+        "primary_fallback": 0,
     }
     assert result.metadata["permit_group_provider_calls"] == 0
     assert result.metadata["permit_group_estimated_saved_calls"] == 2
@@ -450,7 +505,7 @@ def test_permit_infrastructure_failure_does_not_use_primary_pass_fallback(
     assert evaluation.final_status == HOLD_LABEL
     assert evaluation.source == "permit_group_hold"
     assert evaluation.permit_group_path == "hold_without_llm"
-    assert "primary_fallback" not in result.metadata["permit_group_path_counts"]
+    assert result.metadata["permit_group_path_counts"]["primary_fallback"] == 0
     assert client.call_count == 0
 
 
@@ -589,7 +644,7 @@ def test_target_group_metadata_contains_no_absolute_permit_path_or_provider_reas
     assert result.metadata["permit_llm_audit"] == [
         {
             "group_id": result.metadata["permit_group_audit"][0]["group_id"],
-            "event": "group_response_parsed",
+            "event": "group_batch_response_parsed",
         }
     ]
     assert result.metadata["extract_dir"] is None
@@ -726,3 +781,396 @@ def test_generic_method_rules_do_not_overwrite_grouped_authoritative_verdict():
     assert evaluation.reason == "허가서 그룹 판정"
     assert evaluation.source == "permit_group_deterministic"
     assert metadata["applied_count"] == 0
+
+
+def _synthetic_group_shape(store, modes):
+    groups = []
+    audits = []
+    records = []
+    chunks = []
+    conditions = []
+    stage_key = "componenta중간체원액"
+    for position, mode in enumerate(modes):
+        order = position + 1
+        batch = f"LOT-{order:03d}"
+        candidate_ids = ()
+        blocker = None
+        facts = ()
+        batch_evidence = BatchEvidence(
+            state="explicit",
+            batch=batch,
+            stage_key=stage_key,
+            record_order_idxs=(order,),
+            candidates=(),
+        )
+        result = "적합"
+        if mode == "deterministic":
+            evidence_id = f"numeric-evidence-{position}"
+            candidate_ids = (evidence_id,)
+            chunks.append(_chunk(evidence_id))
+            conditions.append(
+                replace(
+                    _numeric_condition(evidence_id),
+                    condition_id=f"numeric-condition-{position}",
+                )
+            )
+            result = "생존율 79%"
+            facts = (
+                SPFact(
+                    fact_id=f"fact-{position}",
+                    record_order_idx=order,
+                    row_ref=f"record:{order}:position:{position}",
+                    field="result",
+                    value=result,
+                    quote=result,
+                    page_start=order,
+                    page_end=order,
+                    source_kind="test",
+                    metric_key="survival_rate",
+                    numeric_value=Decimal("79"),
+                    unit="%",
+                ),
+            )
+        elif mode == "ambiguous":
+            evidence_id = f"semantic-evidence-{position}"
+            candidate_ids = (evidence_id,)
+            chunks.append(_chunk(evidence_id))
+            conditions.append(
+                replace(
+                    _semantic_condition(evidence_id),
+                    condition_id=f"semantic-condition-{position}",
+                )
+            )
+            result = "예상되는 염기서열과 일치함"
+            facts = (
+                SPFact(
+                    fact_id=f"fact-{position}",
+                    record_order_idx=order,
+                    row_ref=f"record:{order}:position:{position}",
+                    field="result",
+                    value=result,
+                    quote=result,
+                    page_start=order,
+                    page_end=order,
+                    source_kind="test",
+                    metric_key="unparsed",
+                    qualifier="fit",
+                ),
+            )
+        elif mode == "hold":
+            blocker = "batch_missing"
+            batch = None
+            batch_evidence = BatchEvidence(
+                state="missing",
+                batch=None,
+                stage_key=stage_key,
+                record_order_idxs=(),
+                candidates=(),
+            )
+
+        groups.append(
+            PermitGroup(
+                group_id=f"group-{position}",
+                stage_key=stage_key,
+                test_key="생존율시험",
+                batch=batch,
+                method_key=None,
+                record_order_idxs=(order,),
+                facts=facts,
+                candidate_evidence_ids=candidate_ids,
+                blocker_code=blocker,
+                batch_evidence=batch_evidence,
+                record_positions=(position,),
+            )
+        )
+        audits.append({"record_positions": [position]})
+        records.append(_record(order, result, batch=batch))
+    store.chunks = chunks
+    store.conditions = conditions
+    return groups, audits, records
+
+
+def test_92_group_shape_uses_nine_batches_and_preserves_classification_counts(
+    quiet_pipeline,
+    monkeypatch,
+    tmp_path,
+):
+    pdf = tmp_path / "measured-92-shape.pdf"
+    _write_pdf(pdf)
+    pipeline, store, client = quiet_pipeline(
+        tmp_path,
+        TARGET_POLICY,
+        _numeric_condition(),
+    )
+    modes = (
+        ["deterministic"] * 11
+        + ["ambiguous"] * 53
+        + ["hold"] * 27
+        + ["fallback"]
+    )
+    groups, audits, records = _synthetic_group_shape(store, modes)
+    monkeypatch.setattr(
+        pipeline_module,
+        "build_permit_groups",
+        lambda *_args, **_kwargs: (groups, audits),
+    )
+
+    result = pipeline.run(
+        pdf,
+        extracted_records=records,
+        static_result=_static(pdf),
+    )
+
+    assert client.singleton_calls == 0
+    assert client.batch_sizes == [6, 6, 6, 6, 6, 6, 6, 6, 5]
+    assert client.call_count == client.batch_calls == 9
+    assert result.metadata["permit_group_batch_count"] == 9
+    assert result.metadata["permit_group_batch_sizes"] == client.batch_sizes
+    assert result.metadata["permit_group_provider_calls"] == 9
+    assert result.metadata["permit_group_estimated_saved_calls"] == 83
+    assert result.metadata["permit_group_path_counts"] == {
+        "deterministic": 11,
+        "ambiguous_llm": 53,
+        "hold_without_llm": 27,
+        "primary_fallback": 1,
+    }
+    assert sum(result.metadata["permit_group_path_counts"].values()) == 92
+    assert result.metadata["permit_group_count"] == 92
+    assert result.metadata["permit_group_raw_test_count"] == 92
+    assert len(_test_evaluations(result)) == 92
+
+
+def test_deterministic_and_structural_hold_groups_make_zero_provider_calls(
+    quiet_pipeline,
+    monkeypatch,
+    tmp_path,
+):
+    pdf = tmp_path / "local-only-groups.pdf"
+    _write_pdf(pdf)
+    pipeline, store, client = quiet_pipeline(
+        tmp_path,
+        TARGET_POLICY,
+        _numeric_condition(),
+    )
+    groups, audits, records = _synthetic_group_shape(
+        store,
+        ["deterministic", "hold", "deterministic", "hold"],
+    )
+    monkeypatch.setattr(
+        pipeline_module,
+        "build_permit_groups",
+        lambda *_args, **_kwargs: (groups, audits),
+    )
+
+    result = pipeline.run(pdf, extracted_records=records, static_result=_static(pdf))
+
+    assert client.call_count == client.singleton_calls == client.batch_calls == 0
+    assert result.metadata["permit_group_batch_count"] == 0
+    assert result.metadata["permit_group_batch_sizes"] == []
+    assert result.metadata["permit_group_path_counts"] == {
+        "deterministic": 2,
+        "ambiguous_llm": 0,
+        "hold_without_llm": 2,
+        "primary_fallback": 0,
+    }
+
+
+def test_disabled_client_holds_ambiguous_groups_without_attempting_batches(
+    quiet_pipeline,
+    monkeypatch,
+    tmp_path,
+):
+    pdf = tmp_path / "disabled-client.pdf"
+    _write_pdf(pdf)
+    pipeline, store, client = quiet_pipeline(
+        tmp_path,
+        TARGET_POLICY,
+        _semantic_condition(),
+    )
+    client.enabled = False
+    groups, audits, records = _synthetic_group_shape(
+        store,
+        ["ambiguous", "ambiguous"],
+    )
+    monkeypatch.setattr(
+        pipeline_module,
+        "build_permit_groups",
+        lambda *_args, **_kwargs: (groups, audits),
+    )
+
+    result = pipeline.run(pdf, extracted_records=records, static_result=_static(pdf))
+
+    assert [item.final_status for item in _test_evaluations(result)] == [
+        HOLD_LABEL,
+        HOLD_LABEL,
+    ]
+    assert client.call_count == client.singleton_calls == client.batch_calls == 0
+    assert result.metadata["permit_group_batch_count"] == 0
+    assert result.metadata["permit_group_batch_sizes"] == []
+    assert result.metadata["permit_group_path_counts"] == {
+        "deterministic": 0,
+        "ambiguous_llm": 2,
+        "hold_without_llm": 0,
+        "primary_fallback": 0,
+    }
+
+
+def test_batch_service_failure_aborts_result_publication(
+    quiet_pipeline,
+    monkeypatch,
+    tmp_path,
+):
+    class FailingBatchClient(_GroupClient):
+        def explain_permit_group_batch_once(self, *, requests):
+            requests = tuple(requests)
+            self.batch_calls += 1
+            self.batch_sizes.append(len(requests))
+            self.call_count += 1
+            raise ClovaServiceError("rate_limit", 429, "42901")
+
+    pdf = tmp_path / "batch-service-failure.pdf"
+    _write_pdf(pdf)
+    pipeline, store, client = quiet_pipeline(
+        tmp_path,
+        TARGET_POLICY,
+        _semantic_condition(),
+        client_type=FailingBatchClient,
+    )
+    groups, audits, records = _synthetic_group_shape(store, ["ambiguous"])
+    monkeypatch.setattr(
+        pipeline_module,
+        "build_permit_groups",
+        lambda *_args, **_kwargs: (groups, audits),
+    )
+    original_result = pipeline_module.ProcessingResult
+    published = []
+
+    def track_result(*args, **kwargs):
+        published.append(True)
+        return original_result(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline_module, "ProcessingResult", track_result)
+
+    with pytest.raises(ClovaServiceError, match="42901"):
+        pipeline.run(pdf, extracted_records=records, static_result=_static(pdf))
+
+    assert published == []
+    assert client.batch_sizes == [1]
+    assert client.singleton_calls == 0
+
+
+def test_duplicate_order_idx_rows_fan_out_by_distinct_record_position(
+    quiet_pipeline,
+    tmp_path,
+):
+    pdf = tmp_path / "duplicate-order-rows.pdf"
+    _write_pdf(pdf)
+    pipeline, _store, client = quiet_pipeline(
+        tmp_path,
+        TARGET_POLICY,
+        _semantic_condition(),
+    )
+    records = [
+        _record(1, "예상되는 염기서열과 일치함", batch="LOT-A"),
+        _record(1, "예상되는 염기서열과 일치함", batch="LOT-B"),
+    ]
+
+    result = pipeline.run(pdf, extracted_records=records, static_result=_static(pdf))
+    evaluations = _test_evaluations(result)
+
+    assert [item.record_position for item in evaluations] == [0, 1]
+    assert [item.result for item in evaluations] == [item.result for item in records]
+    assert len({item.permit_group_id for item in evaluations}) == 2
+    assert client.batch_sizes == [2]
+    assert client.singleton_calls == 0
+
+
+def test_non_target_legacy_policy_does_not_use_batch_client(
+    quiet_pipeline,
+    tmp_path,
+):
+    pdf = tmp_path / "legacy-never-batched.pdf"
+    _write_pdf(pdf)
+    pipeline, _store, client = quiet_pipeline(
+        tmp_path,
+        LEGACY_POLICY,
+        _numeric_condition(),
+    )
+    pipeline.judge_engine.judge_record = lambda record: Evaluation(
+        order_idx=record.order_idx,
+        record_type="test",
+        test_name=record.test_name or "",
+        result=record.result,
+        final_status=PASS_LABEL,
+        reason="legacy unchanged",
+        source="legacy-source",
+    )
+    client.explain_permit_group_batch_once = lambda **_kwargs: pytest.fail(
+        "legacy policy attempted batch transport"
+    )
+
+    result = pipeline.run(
+        pdf,
+        extracted_records=[_record(1, "생존율 85%")],
+        static_result=_static(pdf),
+    )
+
+    assert _test_evaluations(result)[0].reason == "legacy unchanged"
+    assert "permit_group_batch_count" not in result.metadata
+    assert client.call_count == client.singleton_calls == client.batch_calls == 0
+
+
+def test_batch_progress_and_metadata_are_safe_and_bounded(
+    quiet_pipeline,
+    monkeypatch,
+    tmp_path,
+):
+    class UnsafeAuditClient(_GroupClient):
+        def explain_permit_group_batch_once(self, *, requests):
+            result = super().explain_permit_group_batch_once(requests=requests)
+            for entry in self.permit_audit[-len(tuple(requests)) :]:
+                entry["prompt"] = "PRIVATE-PROMPT"
+                entry["path"] = str(tmp_path / "private" / "permit.pdf")
+            return result
+
+    pdf = tmp_path / "seven-groups.pdf"
+    _write_pdf(pdf)
+    pipeline, store, client = quiet_pipeline(
+        tmp_path,
+        TARGET_POLICY,
+        _semantic_condition(),
+        client_type=UnsafeAuditClient,
+    )
+    groups, audits, records = _synthetic_group_shape(
+        store,
+        ["ambiguous"] * 7,
+    )
+    monkeypatch.setattr(
+        pipeline_module,
+        "build_permit_groups",
+        lambda *_args, **_kwargs: (groups, audits),
+    )
+    messages = []
+
+    result = pipeline.run(
+        pdf,
+        extracted_records=records,
+        static_result=_static(pdf),
+        progress_callback=messages.append,
+    )
+
+    assert [message for message in messages if message.startswith("허가서 의미 판정 묶음")] == [
+        "허가서 의미 판정 묶음 1/2",
+        "허가서 의미 판정 묶음 2/2",
+    ]
+    assert result.metadata["permit_group_batch_count"] == 2
+    assert result.metadata["permit_group_batch_sizes"] == [6, 1]
+    assert max(result.metadata["permit_group_batch_sizes"]) <= 6
+    assert sum(result.metadata["permit_group_batch_sizes"]) == 7
+    serialized = repr(result.metadata["permit_llm_audit"])
+    assert "PRIVATE-PROMPT" not in serialized
+    assert str(tmp_path) not in serialized
+    assert all(
+        set(item) <= {"group_id", "event", "error_type"}
+        for item in result.metadata["permit_llm_audit"]
+    )

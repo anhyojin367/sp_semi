@@ -395,6 +395,8 @@ def test_target_metadata_has_sanitized_cold_and_warm_index_audit(pipeline_env):
         assert metadata["permit_paths"] == [pipeline_env.permit.name]
         assert metadata["resolved_permit_paths"] == [pipeline_env.permit.name]
         assert metadata["permit_extraction_diagnostics"][0]["path"] == pipeline_env.permit.name
+        assert metadata["permit_group_batch_count"] == 0
+        assert metadata["permit_group_batch_sizes"] == []
 
 
 def test_new_diagnostics_whitelist_fields_and_reduce_unsafe_failure(pipeline_env):
