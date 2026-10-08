@@ -74,9 +74,18 @@ class _Observation:
     fact_id: str
     metric_key: str
     numeric_value: Decimal | None
+    numeric_operator: str | None
     unit: str | None
     method_key: str | None
     qualifier: str | None
+
+
+@dataclass(frozen=True)
+class _NumericInterval:
+    lower: Decimal | None
+    upper: Decimal | None
+    lower_inclusive: bool
+    upper_inclusive: bool
 
 
 _OBSERVATION_FIELDS = frozenset({"result", "test_period"})
@@ -136,6 +145,26 @@ _RESULT_QUANTITY = re.compile(
     r"(?:[A-Za-zμµ]+(?:\s*/\s*[A-Za-zμµ0-9]+)?))",
     re.IGNORECASE,
 )
+_RESULT_PREFIX_OPERATOR = re.compile(
+    r"(?P<operator>최소|최대|>=|<=|>|<|≥|≤)\s*$"
+)
+_RESULT_SUFFIX_OPERATOR = re.compile(
+    r"^\s*(?P<operator>이상|이하|초과|미만)"
+)
+_RESULT_OPERATOR_ALIASES = {
+    "최소": ">=",
+    "이상": ">=",
+    ">=": ">=",
+    "≥": ">=",
+    "최대": "<=",
+    "이하": "<=",
+    "<=": "<=",
+    "≤": "<=",
+    "초과": ">",
+    ">": ">",
+    "미만": "<",
+    "<": "<",
+}
 _DATE_TOKEN = re.compile(
     r"(?P<year>20\d{2})\s*(?P<date_sep>[./-]|년)\s*"
     r"(?P<month>\d{1,2})\s*(?P<month_sep>[./-]|월)\s*"
@@ -320,10 +349,33 @@ def _typed_observation(fact: SPFact) -> _Observation | None:
         fact_id=fact.fact_id,
         metric_key=metric,
         numeric_value=number,
+        numeric_operator="==" if number is not None else None,
         unit=fact.unit,
         method_key=_method(fact.method_key),
         qualifier=qualifier,
     )
+
+
+def _raw_numeric_operator(text: str, match: re.Match[str]) -> str | None:
+    """Return the assertion attached to one raw result quantity.
+
+    A result such as ``<90%`` describes a set of possible observed values, not
+    the exact boundary value 90.  Prefix and Korean suffix spellings are both
+    supported.  Conflicting spellings stay indeterminate instead of silently
+    selecting one of them.
+    """
+    prefix = _RESULT_PREFIX_OPERATOR.search(text[:match.start()])
+    suffix = _RESULT_SUFFIX_OPERATOR.search(text[match.end():])
+    operators = {
+        _RESULT_OPERATOR_ALIASES[item.group("operator")]
+        for item in (prefix, suffix)
+        if item is not None
+    }
+    if not operators:
+        return "=="
+    if len(operators) == 1:
+        return operators.pop()
+    return None
 
 
 def _raw_result_observations(fact: SPFact) -> tuple[_Observation, ...]:
@@ -348,6 +400,7 @@ def _raw_result_observations(fact: SPFact) -> tuple[_Observation, ...]:
                 fact_id=fact.fact_id,
                 metric_key=_qualitative_metric(text, metric_hint),
                 numeric_value=None,
+                numeric_operator=None,
                 unit=None,
                 method_key=method,
                 qualifier=qualifier,
@@ -356,7 +409,8 @@ def _raw_result_observations(fact: SPFact) -> tuple[_Observation, ...]:
 
     for index, match in enumerate(_RESULT_QUANTITY.finditer(text)):
         prefix = text[max(0, match.start() - 3):match.start()]
-        if re.search(r"[±~～] *$", prefix):
+        suffix = text[match.end():match.end() + 3]
+        if re.search(r"[±~～] *$", prefix) or re.match(r"^\s*[±~～]", suffix):
             # A tolerance/range fragment is not a single observed value.
             continue
         number = _decimal(match.group("number"))
@@ -385,6 +439,7 @@ def _raw_result_observations(fact: SPFact) -> tuple[_Observation, ...]:
                 fact_id=fact.fact_id,
                 metric_key=metric,
                 numeric_value=number,
+                numeric_operator=_raw_numeric_operator(text, match),
                 unit=unit,
                 method_key=method,
                 qualifier=None,
@@ -400,6 +455,7 @@ def _raw_result_observations(fact: SPFact) -> tuple[_Observation, ...]:
                     fact_id=fact.fact_id,
                     metric_key=metric_hint or "measurement",
                     numeric_value=number,
+                    numeric_operator="==",
                     unit=None,
                     method_key=method,
                     qualifier=None,
@@ -414,8 +470,24 @@ def _observations(facts: Sequence[SPFact]) -> tuple[_Observation, ...]:
         field = _nfkc(fact.field).strip().casefold()
         if field not in _OBSERVATION_FIELDS:
             continue
+        raw_result = (
+            _raw_result_observations(fact)
+            if field == "result"
+            else ()
+        )
         typed = _typed_observation(fact)
         if typed is not None:
+            raw_numeric = tuple(
+                item for item in raw_result if item.numeric_value is not None
+            )
+            if typed.numeric_value is not None and (
+                len(raw_numeric) > 1
+                or any(item.numeric_operator != "==" for item in raw_numeric)
+            ):
+                # Structured extraction may keep only the first numeric scalar.
+                # Preserve bounds and repeated measurements from the source cell.
+                result.extend(raw_result)
+                continue
             result.append(typed)
             continue
         if field in {"test_period", "test_date"}:
@@ -427,13 +499,14 @@ def _observations(facts: Sequence[SPFact]) -> tuple[_Observation, ...]:
                         fact_id=fact.fact_id,
                         metric_key="incubation_duration",
                         numeric_value=duration,
+                        numeric_operator="==",
                         unit="s",
                         method_key=_method(fact.method_key),
                         qualifier=None,
                     )
                 )
             continue
-        result.extend(_raw_result_observations(fact))
+        result.extend(raw_result)
     return tuple(result)
 
 
@@ -459,25 +532,99 @@ def _condition_observations(
     return [], "fact_missing"
 
 
-def _compare(actual: Decimal, operator: str | None, expected: Decimal) -> bool | None:
+def _operator_interval(value: Decimal, operator: str | None) -> _NumericInterval | None:
     normalized = {"=": "==", "≥": ">=", "≤": "<="}.get(operator or "", operator)
     if normalized == "==":
-        return actual == expected
+        return _NumericInterval(value, value, True, True)
     if normalized == ">=":
-        return actual >= expected
+        return _NumericInterval(value, None, True, False)
     if normalized == ">":
-        return actual > expected
+        return _NumericInterval(value, None, False, False)
     if normalized == "<=":
-        return actual <= expected
+        return _NumericInterval(None, value, False, True)
     if normalized == "<":
-        return actual < expected
+        return _NumericInterval(None, value, False, False)
     return None
+
+
+def _condition_interval(condition: PermitCondition) -> _NumericInterval | None:
+    if condition.kind == "range":
+        lower = _quantity(condition.lower, condition.unit) if condition.lower is not None else None
+        upper = _quantity(condition.upper, condition.unit) if condition.upper is not None else None
+        if lower is None or upper is None or lower[1] != upper[1]:
+            return None
+        return _NumericInterval(
+            lower[0],
+            upper[0],
+            condition.lower_inclusive,
+            condition.upper_inclusive,
+        )
+    expected = _quantity(condition.value, condition.unit) if condition.value is not None else None
+    if expected is None:
+        return None
+    return _operator_interval(
+        expected[0],
+        condition.operator or ("==" if condition.kind == "exact" else None),
+    )
+
+
+def _interval_is_subset(inner: _NumericInterval, outer: _NumericInterval) -> bool:
+    if outer.lower is not None:
+        if inner.lower is None or inner.lower < outer.lower:
+            return False
+        if (
+            inner.lower == outer.lower
+            and inner.lower_inclusive
+            and not outer.lower_inclusive
+        ):
+            return False
+    if outer.upper is not None:
+        if inner.upper is None or inner.upper > outer.upper:
+            return False
+        if (
+            inner.upper == outer.upper
+            and inner.upper_inclusive
+            and not outer.upper_inclusive
+        ):
+            return False
+    return True
+
+
+def _intervals_are_disjoint(left: _NumericInterval, right: _NumericInterval) -> bool:
+    if left.upper is not None and right.lower is not None:
+        if left.upper < right.lower:
+            return True
+        if (
+            left.upper == right.lower
+            and not (left.upper_inclusive and right.lower_inclusive)
+        ):
+            return True
+    if right.upper is not None and left.lower is not None:
+        if right.upper < left.lower:
+            return True
+        if (
+            right.upper == left.lower
+            and not (right.upper_inclusive and left.lower_inclusive)
+        ):
+            return True
+    return False
+
+
+def _numeric_scope(condition: PermitCondition) -> tuple[str, str | None, str | None]:
+    normalized_unit = _canonical_unit(condition.unit)
+    return (
+        _metric(condition.metric_key),
+        _method(condition.method_key),
+        normalized_unit[0] if normalized_unit is not None else None,
+    )
 
 
 def _numeric_execution(
     condition: PermitCondition,
     candidates: Sequence[_Observation],
     consumed: set[str],
+    *,
+    consume_all: bool = False,
 ) -> ConditionExecution:
     expected_unit = _canonical_unit(condition.unit)
     if expected_unit is None:
@@ -496,29 +643,39 @@ def _numeric_execution(
         reason = "unit_incompatible" if saw_numeric else "fact_missing"
         return ConditionExecution(condition.condition_id, "hold", (), reason)
 
-    observation, actual = compatible[0]
-    if condition.kind == "range":
-        lower = _quantity(condition.lower, condition.unit) if condition.lower is not None else None
-        upper = _quantity(condition.upper, condition.unit) if condition.upper is not None else None
-        if lower is None or upper is None or lower[1] != upper[1]:
-            return ConditionExecution(condition.condition_id, "hold", (), "condition_invalid")
-        lower_ok = actual >= lower[0] if condition.lower_inclusive else actual > lower[0]
-        upper_ok = actual <= upper[0] if condition.upper_inclusive else actual < upper[0]
-        passed = lower_ok and upper_ok
+    required = _condition_interval(condition)
+    if required is None:
+        return ConditionExecution(condition.condition_id, "hold", (), "condition_invalid")
+
+    selected = compatible if consume_all else compatible[:1]
+    statuses: list[ExecutionStatus] = []
+    for observation, actual in selected:
+        observed = _operator_interval(actual, observation.numeric_operator)
+        if observed is None:
+            statuses.append("hold")
+        elif _interval_is_subset(observed, required):
+            statuses.append("pass")
+        elif _intervals_are_disjoint(observed, required):
+            statuses.append("fail")
+        else:
+            statuses.append("hold")
+        consumed.add(observation.occurrence_id)
+
+    if any(status == "fail" for status in statuses):
+        status: ExecutionStatus = "fail"
+        reason = "condition_violated"
+    elif any(status == "hold" for status in statuses):
+        status = "hold"
+        reason = "condition_indeterminate"
     else:
-        expected = _quantity(condition.value, condition.unit) if condition.value is not None else None
-        if expected is None:
-            return ConditionExecution(condition.condition_id, "hold", (), "condition_invalid")
-        result = _compare(actual, condition.operator or ("==" if condition.kind == "exact" else None), expected[0])
-        if result is None:
-            return ConditionExecution(condition.condition_id, "hold", (), "operator_unsupported")
-        passed = result
-    consumed.add(observation.occurrence_id)
+        status = "pass"
+        reason = "condition_satisfied"
+    fact_ids = tuple(dict.fromkeys(observation.fact_id for observation, _ in selected))
     return ConditionExecution(
         condition.condition_id,
-        "pass" if passed else "fail",
-        (observation.fact_id,),
-        "condition_satisfied" if passed else "condition_violated",
+        status,
+        fact_ids,
+        reason,
     )
 
 
@@ -609,6 +766,12 @@ def _execute_member_conditions(
     observations = _observations(facts)
     consumed: set[str] = set()
     atomic: dict[str, ConditionExecution] = {}
+    remaining_numeric_scopes: dict[tuple[str, str | None, str | None], int] = {}
+    for condition in conditions:
+        if condition.kind not in {"exact", "compare", "range"}:
+            continue
+        scope = _numeric_scope(condition)
+        remaining_numeric_scopes[scope] = remaining_numeric_scopes.get(scope, 0) + 1
 
     for condition in conditions:
         if condition.kind == "and":
@@ -632,7 +795,14 @@ def _execute_member_conditions(
             )
             continue
         if condition.kind in {"exact", "compare", "range"}:
-            atomic[condition.condition_id] = _numeric_execution(condition, candidates, consumed)
+            scope = _numeric_scope(condition)
+            remaining_numeric_scopes[scope] -= 1
+            atomic[condition.condition_id] = _numeric_execution(
+                condition,
+                candidates,
+                consumed,
+                consume_all=remaining_numeric_scopes[scope] == 0,
+            )
         elif condition.kind == "qualitative":
             atomic[condition.condition_id] = _qualitative_execution(condition, candidates, consumed)
         else:

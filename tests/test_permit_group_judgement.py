@@ -459,6 +459,68 @@ def test_normative_text_copied_into_result_is_not_an_observation(value):
     assert (execution.status, execution.fact_ids) == ("hold", ())
 
 
+@pytest.mark.parametrize("value", ["<90%", "90% 미만"])
+def test_raw_qualified_numeric_result_cannot_be_reinterpreted_as_exact_boundary(value):
+    condition = _condition(value=Decimal("90"), unit="%")
+    qualified_result = _fact(
+        "qualified-result",
+        metric_key="survival_rate",
+        numeric_value=None,
+        unit=None,
+        value=value,
+    )
+
+    execution, = execute_permit_conditions((condition,), (qualified_result,))
+
+    assert (execution.status, execution.reason_code) == (
+        "fail",
+        "condition_violated",
+    )
+    assert execution.fact_ids == (qualified_result.fact_id,)
+
+
+def test_typed_numeric_value_cannot_erase_the_raw_result_comparator():
+    condition = _condition(value=Decimal("90"), unit="%")
+    qualified_result = _fact(
+        "typed-qualified-result",
+        metric_key="survival_rate",
+        numeric_value=Decimal("90"),
+        unit="%",
+        value="<90%",
+    )
+
+    execution, = execute_permit_conditions((condition,), (qualified_result,))
+
+    assert (execution.status, execution.reason_code) == (
+        "fail",
+        "condition_violated",
+    )
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("95% (repeat: 80%)", "fail"),
+        ("95% (repeat: 92%)", "pass"),
+        ("90% 이하", "hold"),
+    ],
+)
+def test_every_repeated_numeric_observation_is_checked_without_optimistic_first_value(value, expected):
+    condition = _condition(value=Decimal("90"), unit="%")
+    repeated_result = _fact(
+        "repeated-result",
+        metric_key="survival_rate",
+        numeric_value=None,
+        unit=None,
+        value=value,
+    )
+
+    execution, = execute_permit_conditions((condition,), (repeated_result,))
+
+    assert execution.status == expected
+    assert execution.fact_ids == (repeated_result.fact_id,)
+
+
 def test_partial_structure_never_becomes_deterministic_pass_but_fail_closes():
     structured = _condition()
     unparsed = _condition(

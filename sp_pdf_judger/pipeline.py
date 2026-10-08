@@ -18,7 +18,7 @@ from .extractor import extract_records
 from .extraction_runtime import read_extraction_report, validate_extraction_report
 from .hierarchy import build_document_tree
 from .judgement import JudgeEngine
-from .llm import ClovaJudgeClient
+from .llm import ClovaExecutionSettings, ClovaJudgeClient
 from .permit_catalog import ResolvedPermit, permit_hash_map, resolve_permits
 from .permit_group_batching import (
     index_group_batch_response,
@@ -1127,6 +1127,7 @@ class DocumentJudgePipeline:
         permit_resolution: ResolvedPermit | None = None,
         permit_enabled: bool = True,
         rule_dir: Path | None = None,
+        llm_execution_settings: ClovaExecutionSettings | None = None,
     ) -> None:
         self.company = clean_text(company)
         self.product = clean_text(product)
@@ -1145,7 +1146,8 @@ class DocumentJudgePipeline:
         )
         self.rag_store = UcumRagStore()
         self.llm_client = ClovaJudgeClient(
-            domain_detail_context=self.detail_profile.render_for_llm()
+            domain_detail_context=self.detail_profile.render_for_llm(),
+            execution_settings=llm_execution_settings,
         )
         self.permit_store = PermitPdfStore(
             active_permit_paths,

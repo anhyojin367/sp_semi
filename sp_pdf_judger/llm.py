@@ -38,12 +38,13 @@ from .permit_group_batching import PermitGroupBatchRequest
 
 
 _PLACEHOLDER_CLOVA_API_KEYS = {"YOUR_CLOVA_API_KEY", "YOUR_API_KEY"}
+ClovaExecutionSettings = tuple[str, str, str]
 
 
-def _resolve_clova_execution_settings(
+def resolve_clova_execution_settings(
     api_key: Optional[str] = None,
     model: Optional[str] = None,
-) -> tuple[str, str, str]:
+) -> ClovaExecutionSettings:
     """Resolve the live CLOVA settings without exposing them to cache metadata."""
     # Streamlit may stay running while .env changes, so every new judgement
     # resolves the files again with the same precedence as the client.
@@ -62,9 +63,14 @@ def _resolve_clova_execution_settings(
     return resolved_key, resolved_model, resolved_base_url
 
 
-def llm_execution_fingerprint() -> str:
+_resolve_clova_execution_settings = resolve_clova_execution_settings
+
+
+def llm_execution_fingerprint(
+    settings: ClovaExecutionSettings | None = None,
+) -> str:
     """Return a non-secret identity for result-affecting CLOVA execution settings."""
-    api_key, model, base_url = _resolve_clova_execution_settings()
+    api_key, model, base_url = settings or resolve_clova_execution_settings()
     normalized_base_url = base_url.rstrip("/")
     canonical = json.dumps(
         {
@@ -110,11 +116,15 @@ class ClovaJudgeClient:
         api_key: Optional[str] = None,
         model: Optional[str] = None,
         domain_detail_context: str | None = None,
+        execution_settings: ClovaExecutionSettings | None = None,
     ) -> None:
-        self.api_key, self.model, self.base_url = _resolve_clova_execution_settings(
-            api_key=api_key,
-            model=model,
-        )
+        if execution_settings is None:
+            execution_settings = resolve_clova_execution_settings(
+                api_key=api_key,
+                model=model,
+            )
+        self.api_key, self.model, self.base_url = execution_settings
+        self.execution_fingerprint = llm_execution_fingerprint(execution_settings)
         self.max_completion_tokens = CLOVA_MAX_COMPLETION_TOKENS
         self.client = None
         self.enabled = False

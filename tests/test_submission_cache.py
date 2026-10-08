@@ -90,6 +90,91 @@ def test_llm_execution_fingerprint_ignores_api_key_value_and_never_exposes_secre
     assert llm_module.llm_execution_fingerprint() == normalized
 
 
+def test_execution_settings_change_during_review_cannot_relabel_or_publish_result(monkeypatch, tmp_path):
+    pdf = tmp_path / "sp.pdf"
+    pdf.write_bytes(b"sample")
+    permit = tmp_path / "permit.pdf"
+    permit.write_bytes(b"permit")
+    live = {"fingerprint": "offline-fingerprint"}
+    snapshotted_settings = ("", "HCX-007", "https://clova.example.test/v1")
+    received_settings = []
+    cache_publications = []
+    status_publications = []
+
+    monkeypatch.setattr(bridge.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(
+        bridge,
+        "resolve_clova_execution_settings",
+        lambda: snapshotted_settings,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        bridge,
+        "llm_execution_fingerprint",
+        lambda settings=None: (
+            "offline-fingerprint" if settings is not None else live["fingerprint"]
+        ),
+    )
+    monkeypatch.setattr(
+        bridge,
+        "resolve_domain_detail_profile",
+        lambda *_args: SimpleNamespace(fingerprint="detail", sources=[]),
+    )
+    monkeypatch.setattr(
+        bridge,
+        "resolve_permits",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            paths=[permit], fingerprint="permit", policy=None, errors=[]
+        ),
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_write_summary_csv_from_result",
+        lambda _result, path: path.write_text("summary", encoding="utf-8"),
+    )
+    monkeypatch.setattr(bridge, "make_stage_csv_zip", lambda **_kwargs: None)
+    monkeypatch.setattr(bridge, "_attach_rule_regression_log", lambda artifacts: artifacts)
+    monkeypatch.setattr(
+        bridge,
+        "_write_judgement_cache",
+        lambda *_args: cache_publications.append(_args),
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_remember_judgement_artifacts",
+        lambda artifacts: status_publications.append(artifacts),
+    )
+
+    class Pipeline:
+        def __init__(self, **kwargs):
+            received_settings.append(kwargs.get("llm_execution_settings"))
+
+        def run(self, *_args, **_kwargs):
+            live["fingerprint"] = "online-fingerprint"
+            return SimpleNamespace(
+                extracted_records=[],
+                metadata={
+                    "llm_enabled": False,
+                    "permit_extraction_diagnostics": [],
+                },
+                summary=SimpleNamespace(held=0),
+            )
+
+    monkeypatch.setattr(bridge, "DocumentJudgePipeline", Pipeline)
+
+    with pytest.raises(bridge.JudgementCacheError, match="실행 설정"):
+        bridge.ensure_judgement_artifacts(
+            pdf_path=pdf,
+            permit_paths=[permit],
+            original_csv_dir=None,
+            _background=True,
+        )
+
+    assert received_settings == [snapshotted_settings, snapshotted_settings]
+    assert cache_publications == []
+    assert status_publications == []
+
+
 def test_topbar_exposes_release_marker_without_changing_visible_title(monkeypatch):
     from contextlib import nullcontext
 

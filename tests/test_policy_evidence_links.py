@@ -51,3 +51,19 @@ def test_ambiguous_basename_does_not_guess_and_duplicate_page_is_one_link(tmp_pa
         [tmp_path / "a" / "permit.pdf", tmp_path / "b" / "permit.pdf"]), "R07")
     markup = _policy_evidence_links(result(tmp_path, evidence * 2), "R07")
     assert len(parsed_links(markup)) == 1
+
+
+def test_sanitized_permit_basename_links_to_the_runtime_uploaded_pdf(tmp_path):
+    runtime_permit = tmp_path / "uploaded-permits" / "permit.pdf"
+    runtime_permit.parent.mkdir()
+    runtime_permit.write_bytes(b"permit")
+    linked = result(
+        tmp_path,
+        [{"source": "permit", "file": "permit.pdf", "page": 13}],
+    )
+    linked.metadata["permit_paths"] = ["permit.pdf"]
+    linked.runtime_permit_paths = (runtime_permit,)
+
+    markup = _policy_evidence_links(linked, "R07")
+
+    assert parsed_links(markup) == [(runtime_permit, 13)]

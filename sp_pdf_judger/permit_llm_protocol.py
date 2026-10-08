@@ -9,7 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 
 from .config import FAIL_LABEL, HOLD_LABEL, PASS_LABEL
 
@@ -51,6 +51,8 @@ class GroundedGroupResponse(BaseModel):
 
 
 PERMIT_GROUP_BATCH_PROTOCOL_VERSION = "permit-group-batch-v1"
+_INVALID_BATCH_WIRE_STATUS = "__invalid_batch_wire_item__"
+_WIRE_SCALAR_TYPES = (str, int, float, bool, type(None))
 
 
 class GroundedGroupBatchItem(GroundedGroupResponse):
@@ -74,6 +76,41 @@ class GroundedConditionDecisionWire(BaseModel):
         | None
     ) = None
     quote: str | int | float | bool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def preserve_attributable_malformed_decision(cls, value: Any) -> Any:
+        """Keep the outer batch parseable while marking this decision invalid.
+
+        CLOVA receives the unchanged strict JSON schema.  This pre-validation
+        path only handles a provider response that violates that schema, so a
+        recognizable group can be rejected independently from healthy siblings.
+        """
+        if not isinstance(value, dict):
+            return value
+        known = {"condition_id", "status", "fact_ids", "quote"}
+        data = {key: value[key] for key in known if key in value}
+        malformed = bool(set(value) - known)
+        for key in ("condition_id", "status", "quote"):
+            if key in data and not isinstance(data[key], _WIRE_SCALAR_TYPES):
+                data[key] = None
+                malformed = True
+        fact_ids = data.get("fact_ids")
+        if isinstance(fact_ids, list):
+            cleaned = []
+            for item in fact_ids:
+                if isinstance(item, _WIRE_SCALAR_TYPES):
+                    cleaned.append(item)
+                else:
+                    cleaned.append(None)
+                    malformed = True
+            data["fact_ids"] = cleaned
+        elif fact_ids is not None and not isinstance(fact_ids, _WIRE_SCALAR_TYPES):
+            data["fact_ids"] = None
+            malformed = True
+        if malformed:
+            data["status"] = _INVALID_BATCH_WIRE_STATUS
+        return data
 
 
 class GroundedGroupBatchWireItem(BaseModel):
@@ -99,6 +136,42 @@ class GroundedGroupBatchWireItem(BaseModel):
     ) = None
     status: str | int | float | bool | None = None
     reason: str | int | float | bool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def preserve_attributable_malformed_item(cls, value: Any) -> Any:
+        """Retain a usable group ID and defer item rejection to ID indexing."""
+        if not isinstance(value, dict):
+            return value
+        known = {
+            "group_id",
+            "selected_evidence_id",
+            "decisions",
+            "status",
+            "reason",
+        }
+        data = {key: value[key] for key in known if key in value}
+        malformed = bool(set(value) - known)
+        for key in ("group_id", "selected_evidence_id", "status", "reason"):
+            if key in data and not isinstance(data[key], _WIRE_SCALAR_TYPES):
+                data[key] = None
+                malformed = True
+        decisions = data.get("decisions")
+        if isinstance(decisions, list):
+            cleaned = []
+            for item in decisions:
+                if isinstance(item, (dict, *_WIRE_SCALAR_TYPES)):
+                    cleaned.append(item)
+                else:
+                    cleaned.append(None)
+                    malformed = True
+            data["decisions"] = cleaned
+        elif decisions is not None and not isinstance(decisions, _WIRE_SCALAR_TYPES):
+            data["decisions"] = None
+            malformed = True
+        if malformed:
+            data["status"] = _INVALID_BATCH_WIRE_STATUS
+        return data
 
 
 class GroundedGroupBatchResponse(BaseModel):

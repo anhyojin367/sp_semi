@@ -28,7 +28,10 @@ import streamlit.components.v1 as components
 from sp_pdf_judger.domain_details import resolve_domain_detail_profile
 from sp_pdf_judger.permit_catalog import resolve_submission_permits as resolve_permits
 from sp_pdf_judger.permit_index import permit_evaluation_fingerprint
-from sp_pdf_judger.llm import llm_execution_fingerprint
+from sp_pdf_judger.llm import (
+    llm_execution_fingerprint,
+    resolve_clova_execution_settings,
+)
 from sp_pdf_judger.pipeline import DocumentJudgePipeline
 from sp_pdf_judger.clova_transport import ClovaServiceError, clova_request_context
 from sp_pdf_judger.permit_text_view import permit_view_for_result
@@ -118,7 +121,9 @@ def _policy_evidence_links(result: Any, rule_id: str) -> str:
     audit = next((row for row in result.metadata.get("policy_audit", []) if row["rule_id"] == rule_id), None)
     if not audit:
         return ""
-    permits = [Path(p) for p in result.metadata.get("permit_paths", [])]
+    runtime_permits = getattr(result, "runtime_permit_paths", ())
+    permit_source = runtime_permits or result.metadata.get("permit_paths", [])
+    permits = [Path(p) for p in permit_source]
     permit_view = permit_view_for_result(result)
     links, quotes = {}, {}
     for evidence in audit.get("evidence", []):
@@ -178,10 +183,16 @@ def _artifact_key(
     detail_fingerprint: str = "",
     permit_fingerprint: str = "",
     product_mapping_id: str = "",
+    llm_fingerprint: str | None = None,
 ) -> str:
     permit_sig = "::".join(_file_sig(path) for path in permit_paths) if permit_paths else "no_permit"
     csv_sig = _file_sig(original_csv_dir) if original_csv_dir else "no_csv_dir"
 
+    execution_fingerprint = (
+        llm_execution_fingerprint()
+        if llm_fingerprint is None
+        else llm_fingerprint
+    )
     raw = (
         f"{JUDGEMENT_CACHE_VERSION}::"
         f"{extraction_fingerprint()}::"
@@ -190,7 +201,7 @@ def _artifact_key(
         f"{csv_sig}::"
         f"{company.strip()}::{product.strip()}::{product_mapping_id.strip()}::"
         f"{detail_fingerprint}::{permit_fingerprint}::{policy_fingerprint()}::"
-        f"{permit_evaluation_fingerprint()}::{llm_execution_fingerprint()}"
+        f"{permit_evaluation_fingerprint()}::{execution_fingerprint}"
     )
 
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -1321,10 +1332,18 @@ def get_judgement_job(
             product,
             product_mapping_id=product_mapping_id,
         )
+        execution_settings = resolve_clova_execution_settings()
+        execution_fingerprint = llm_execution_fingerprint(execution_settings)
         key = _artifact_key(Path(pdf_path), list(permits.paths), original_csv_dir,
                             company, product, details.fingerprint, permits.fingerprint,
-                            product_mapping_id)
-        _prepared = (details, permits, key)
+                            product_mapping_id, execution_fingerprint)
+        _prepared = (
+            details,
+            permits,
+            key,
+            execution_settings,
+            execution_fingerprint,
+        )
     key = _prepared[2]
     target = Path(pdf_path).resolve()
     retry_request = st.session_state.pop(_RETRY_REQUEST_SESSION_KEY, None)
@@ -1376,8 +1395,18 @@ def ensure_judgement_artifacts(
             product,
             product_mapping_id=product_mapping_id,
         )
+        execution_settings = resolve_clova_execution_settings()
+        execution_fingerprint = llm_execution_fingerprint(execution_settings)
     else:
-        detail_profile, permit_resolution, _ = _prepared
+        detail_profile, permit_resolution = _prepared[:2]
+        if len(_prepared) >= 5:
+            execution_settings = _prepared[3]
+            execution_fingerprint = _prepared[4]
+        else:
+            # Compatibility for process-local jobs created before this attempt
+            # snapshot was introduced. New production jobs always use 5 items.
+            execution_settings = resolve_clova_execution_settings()
+            execution_fingerprint = llm_execution_fingerprint(execution_settings)
     resolved_permit_paths = list(permit_resolution.paths)
 
     key = _artifact_key(
@@ -1389,6 +1418,7 @@ def ensure_judgement_artifacts(
         detail_profile.fingerprint,
         permit_resolution.fingerprint,
         product_mapping_id,
+        execution_fingerprint,
     )
     session_key = f"sp_direct_judgement_artifacts::{key}"
 
@@ -1402,7 +1432,13 @@ def ensure_judgement_artifacts(
         job = get_judgement_job(pdf_path=pdf_path, permit_paths=permit_paths,
             original_csv_dir=original_csv_dir, company=company, product=product,
             product_mapping_id=product_mapping_id,
-            _prepared=(detail_profile, permit_resolution, key))
+            _prepared=(
+                detail_profile,
+                permit_resolution,
+                key,
+                execution_settings,
+                execution_fingerprint,
+            ))
         if _defer_pending and not job.future.done():
             raise JudgementPending(job)
         with st.spinner("문서 판정 결과를 준비하고 있습니다..."):
@@ -1424,9 +1460,15 @@ def ensure_judgement_artifacts(
     # server processes use the same stable lockfile outside the archive tree.
     with artifact_process_lock(root_dir.parent / ".locks" / f"{key}.lock",
             on_wait=lambda: progress("다른 프로세스의 동일 문서 판정 완료 대기")) as waited:
+        if llm_execution_fingerprint() != execution_fingerprint:
+            raise JudgementCacheError(
+                "검수 대기 중 CLOVA 실행 설정이 변경되어 이전 설정의 결과를 적용하지 않았습니다. "
+                "문서 목록에서 '검수 진행'을 눌러 다시 확인하세요."
+            )
         if key != _artifact_key(pdf_path, resolved_permit_paths, original_csv_dir,
                 company, product, detail_profile.fingerprint,
-                permit_resolution.fingerprint, product_mapping_id):
+                permit_resolution.fingerprint, product_mapping_id,
+                execution_fingerprint):
             raise JudgementCacheError(
                 "대기 중 입력 문서 또는 판정 규칙이 변경되어 이전 결과를 적용하지 않았습니다. "
                 "문서 목록에서 '검수 진행'을 눌러 다시 확인하세요."
@@ -1445,16 +1487,26 @@ def ensure_judgement_artifacts(
                     company=company, product=product, detail_profile=detail_profile,
                     product_mapping_id=product_mapping_id,
                     permit_resolution=permit_resolution, progress=progress,
-                    _retry_failed=_retry_failed and not waited)
+                    _retry_failed=_retry_failed and not waited,
+                    llm_execution_settings=execution_settings,
+                    attempt_llm_fingerprint=execution_fingerprint)
         except ClovaServiceError as exc:
             # Keep failed requests separate from all actual judgement results.
             # No fake HOLD rows, summary CSV or completed pickle is published.
             _remember_service_failure(root_dir, key, pdf_path, exc,
-                permit_resolution, detail_profile)
+                permit_resolution, detail_profile, execution_fingerprint)
             raise
 
 
-def _remember_service_failure(root_dir, key, pdf_path, error, permits, details):
+def _remember_service_failure(
+    root_dir,
+    key,
+    pdf_path,
+    error,
+    permits,
+    details,
+    execution_fingerprint=None,
+):
     path = root_dir / "service_failure.json"
     if not path.exists():
         pending = None
@@ -1478,7 +1530,9 @@ def _remember_service_failure(root_dir, key, pdf_path, error, permits, details):
         "summary_counts": {}, "service_failure": error.as_dict(),
         "rule_fingerprint": policy_fingerprint(),
         "extraction_fingerprint": extraction_fingerprint(),
-        "llm_execution_fingerprint": llm_execution_fingerprint(),
+        "llm_execution_fingerprint": (
+            execution_fingerprint or llm_execution_fingerprint()
+        ),
         "permit_fingerprint": permits.fingerprint,
         "detail_fingerprint": details.fingerprint,
     })
@@ -1512,7 +1566,8 @@ def _record_judgement_attempt(root_dir: Path, key: str, pdf_path: Path) -> None:
 
 def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
         original_csv_dir, company, product, product_mapping_id, detail_profile, permit_resolution,
-        progress, _retry_failed):
+        progress, _retry_failed, llm_execution_settings,
+        attempt_llm_fingerprint):
     """Caller must hold the artifact OS lock through publication/status writes."""
     _ensure_dir(root_dir)
     result_cache_path = root_dir / "judgement_artifacts.pkl"
@@ -1556,6 +1611,11 @@ def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
         if artifacts is not None and (not _retry_failed or not _has_runtime_llm_failure(artifacts)):
             # Failed API attempts are reviewable history, never completed
             # reviews. _remember_judgement_artifacts keeps their failed status.
+            if llm_execution_fingerprint() != attempt_llm_fingerprint:
+                raise JudgementCacheError(
+                    "검수 중 CLOVA 실행 설정이 변경되어 저장 결과를 적용하지 않았습니다. "
+                    "문서 목록에서 '검수 진행'을 눌러 다시 확인하세요."
+                )
             artifacts["root_dir"] = root_dir
             artifacts["summary_before_path"] = summary_before_path
             artifacts["summary_after_path"] = summary_after_path
@@ -1586,6 +1646,11 @@ def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
                 )
             if not artifacts.get("rule_regression_run_id"):
                 _attach_rule_regression_log(artifacts)
+            if llm_execution_fingerprint() != attempt_llm_fingerprint:
+                raise JudgementCacheError(
+                    "검수 중 CLOVA 실행 설정이 변경되어 저장 결과를 적용하지 않았습니다. "
+                    "문서 목록에서 '검수 진행'을 눌러 다시 확인하세요."
+                )
             _remember_judgement_artifacts(artifacts)
             return artifacts
 
@@ -1604,6 +1669,7 @@ def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
             product=product,
             permit_resolution=permit_resolution,
             permit_enabled=False,
+            llm_execution_settings=llm_execution_settings,
         )
         before_result = before_pipeline.run(pdf_path, progress_callback=lambda message: progress("SP: " + message))
 
@@ -1614,6 +1680,7 @@ def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
                 company=company,
                 product=product,
                 permit_resolution=permit_resolution,
+                llm_execution_settings=llm_execution_settings,
             )
             after_result = after_pipeline.run(
                 pdf_path,
@@ -1623,6 +1690,12 @@ def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
             )
         else:
             after_result = before_result
+
+        if llm_execution_fingerprint() != attempt_llm_fingerprint:
+            raise JudgementCacheError(
+                "검수 중 CLOVA 실행 설정이 변경되어 완료 결과를 저장하지 않았습니다. "
+                "문서 목록에서 '검수 진행'을 눌러 다시 확인하세요."
+            )
 
         progress("판정 완료 · 요약 및 근거 파일 생성")
         _write_summary_csv_from_result(before_result, summary_before_path)
@@ -1686,10 +1759,15 @@ def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
         "detail_fingerprint": detail_profile.fingerprint,
         "rule_fingerprint": policy_fingerprint(),
         "extraction_fingerprint": extraction_fingerprint(),
-        "llm_execution_fingerprint": llm_execution_fingerprint(),
+        "llm_execution_fingerprint": attempt_llm_fingerprint,
         "detail_sources": detail_profile.sources,
     }
 
+    if llm_execution_fingerprint() != attempt_llm_fingerprint:
+        raise JudgementCacheError(
+            "검수 중 CLOVA 실행 설정이 변경되어 완료 결과를 저장하지 않았습니다. "
+            "문서 목록에서 '검수 진행'을 눌러 다시 확인하세요."
+        )
     _attach_rule_regression_log(artifacts)
     _write_judgement_cache(result_cache_path, artifacts)
     _remember_judgement_artifacts(artifacts)

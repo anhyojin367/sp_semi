@@ -157,6 +157,41 @@ def test_recognizable_malformed_item_invalidates_only_that_group():
     assert indexed["group-b"].response is not None
 
 
+@pytest.mark.parametrize(
+    "malformed_fields",
+    [
+        {"reason": {"text": "object values are invalid"}},
+        {"unexpected": "extra fields are invalid"},
+        {
+            "decisions": [
+                {
+                    "condition_id": "condition-2",
+                    "status": "hold",
+                    "fact_ids": [],
+                    "quote": "근거",
+                    "unexpected": True,
+                }
+            ]
+        },
+    ],
+)
+def test_raw_attributable_malformed_item_does_not_poison_healthy_sibling(malformed_fields):
+    requests = (_request("group-a"), _request("group-b"))
+    healthy = _wire("group-a").model_dump()
+    malformed = _wire("group-b").model_dump()
+    malformed.update(malformed_fields)
+
+    response = GroundedGroupBatchResponse.model_validate(
+        {"items": [healthy, malformed]}
+    )
+    indexed = index_group_batch_response(requests, response)
+
+    assert indexed["group-a"].response is not None
+    assert indexed["group-a"].error_code is None
+    assert indexed["group-b"].response is None
+    assert indexed["group-b"].error_code == "llm_batch_item_invalid"
+
+
 @pytest.mark.parametrize("extra_id", ["group-extra", "", 42])
 def test_extra_unknown_or_unattributable_id_invalidates_the_batch(extra_id):
     requests = (_request("group-a"), _request("group-b"))
