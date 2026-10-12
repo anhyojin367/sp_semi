@@ -1064,7 +1064,16 @@ def _status_label(statuses: Iterable[ExecutionStatus]) -> str:
 
 
 def _source_quote_equal(left: Any, right: Any) -> bool:
-    return isinstance(left, str) and isinstance(right, str) and left == right
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    if left == right:
+        return True
+    if "\n" not in right and "\r" not in right:
+        return False
+    # Ignore PDF wrapping, not numbers, decimal precision, units or word tokens:
+    # 6.00 != 6.0, mOsm != nmOsm, "1 0" != "10", "no positive" != "nopositive".
+    token_pattern = r"\d+(?:[.,]\d+)*|[A-Za-z]+|[^\s]"
+    return re.findall(token_pattern, left) == re.findall(token_pattern, right)
 
 
 def _hold_verdict(

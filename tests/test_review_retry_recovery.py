@@ -81,6 +81,26 @@ def test_new_session_and_job_manager_only_read_saved_failure(setup, monkeypatch,
     assert setup.cache.read_bytes() == original
 
 
+@pytest.mark.parametrize("mode,expected", [("deterministic_first", True), ("legacy", False)])
+def test_bridge_uses_local_sp_baseline_only_for_grouped_authority(setup, monkeypatch, mode, expected):
+    from sp_pdf_judger.permit_catalog import PermitPolicy
+    permit = setup.pdf.parent / "linked.pdf"
+    permit.write_bytes(b"fixture")
+    policy = PermitPolicy("submission-linked", True, True, True, "native", mode)
+    monkeypatch.setattr(bridge, "resolve_permits", lambda *a, **kw: SimpleNamespace(
+        paths=[permit], fingerprint="fixture", policy=policy, errors=[]))
+    received = []
+    class Pipeline:
+        def __init__(self, **kwargs):
+            self.before = kwargs.get("permit_enabled") is False
+        def run(self, *args, **kwargs):
+            received.append((self.before, kwargs.get("primary_tests_only", False)))
+            return outcome()
+    monkeypatch.setattr(bridge, "DocumentJudgePipeline", Pipeline)
+    setup.ensure(_background=True)
+    assert received == [(True, expected), (False, False)]
+
+
 def test_explicit_retry_preserves_failed_files_and_runs_only_once(setup):
     setup.save()
     original = setup.cache.read_bytes()

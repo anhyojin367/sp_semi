@@ -4,6 +4,7 @@ import hashlib
 import re
 import unicodedata
 from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
@@ -45,6 +46,7 @@ def _is_product_metadata_page(text: str) -> bool:
     return lines[0] in fields and len(fields.intersection(lines)) >= 2
 
 
+@lru_cache(maxsize=8192)
 def _specific_stage_identity(text: str) -> str:
     value = _compact_identity(text, strip_number=True)
     value = re.sub(r"(?:에대한시험|대한시험|시험)$", "", value)
@@ -71,6 +73,7 @@ def normalize_permit_heading(text: str) -> str:
     return clean_text(_LEADING_SECTION_RE.sub("", text or ""))
 
 
+@lru_cache(maxsize=8192)
 def _compact_identity(text: str, *, strip_number: bool) -> str:
     value = normalize_permit_heading(text) if strip_number else clean_text(text)
     return _NON_IDENTITY_RE.sub("", value.casefold())
@@ -94,6 +97,7 @@ def _record_path_values(record: ExtractedRecord) -> list[str]:
     return values
 
 
+@lru_cache(maxsize=8192)
 def _stage_match_score(record_stage: str, chunk_stage: str) -> float:
     """Score actual stage overlap, favoring a specific normalized path."""
     def meaningful_tokens(value: str) -> set[str]:

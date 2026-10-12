@@ -590,7 +590,9 @@ def _write_entry_atomically(
             mode="w",
             encoding="utf-8",
             dir=entry.parent,
-            prefix=f".{key.value}.",
+            # Randomness already makes the temporary name unique. Repeating
+            # the full digest made it longer than the final entry on Windows.
+            prefix=".permit-",
             suffix=".tmp",
             delete=False,
         ) as stream:

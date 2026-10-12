@@ -1671,7 +1671,18 @@ def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
             permit_enabled=False,
             llm_execution_settings=llm_execution_settings,
         )
-        before_result = before_pipeline.run(pdf_path, progress_callback=lambda message: progress("SP: " + message))
+        grouped_authority = bool(
+            permit_resolution.policy is not None
+            and permit_resolution.policy.authoritative
+            and getattr(permit_resolution.policy, "evaluation_mode", "legacy") == "deterministic_first"
+        )
+        before_result = before_pipeline.run(
+            pdf_path,
+            # Keep the SP baseline and document policies; do not pay for a row
+            # semantic verdict that the authoritative grouped pass will replace.
+            primary_tests_only=grouped_authority,
+            progress_callback=lambda message: progress("SP: " + message),
+        )
 
         if resolved_permit_paths or (permit_resolution.policy is not None and permit_resolution.policy.authoritative):
             progress("허가서 원문 및 적용 기준 준비")

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, fields
 import argparse
 import http.client
 import json
@@ -316,6 +316,12 @@ def _grouped_report(metadata: dict) -> dict[str, object]:
             "primary_fallback": int(path_counts.get("primary_fallback", 0) or 0),
         },
         "provider_calls": int(metadata.get("permit_group_provider_calls", 0) or 0),
+        "planned_batch_count": metadata.get("permit_group_planned_batch_count", 0),
+        "planned_batch_sizes": metadata.get("permit_group_planned_batch_sizes", []),
+        "planned_prompt_chars": metadata.get("permit_group_planned_prompt_chars", []),
+        "compacted_candidate_count": metadata.get("permit_group_compacted_candidate_count", 0),
+        "oversized_count": metadata.get("permit_group_oversized_count", 0),
+        "transport": metadata.get("permit_group_transport", {}),
         "estimated_saved_calls": int(
             metadata.get("permit_group_estimated_saved_calls", 0) or 0
         ),
@@ -449,13 +455,8 @@ def run_benchmark(
                     raise BenchmarkInputError(details)
                 if resolution.policy is None:
                     raise BenchmarkInputError("linked permit policy is unavailable")
-                resolution = replace(
-                    resolution,
-                    policy=replace(
-                        resolution.policy,
-                        evaluation_mode="deterministic_first",
-                    ),
-                )
+                if resolution.policy.evaluation_mode != "deterministic_first":
+                    raise BenchmarkInputError("linked permit did not select grouped evaluation")
 
                 extraction_started = perf_counter()
                 records = _extract_and_expand_records(sp_path, extract_root)
@@ -536,6 +537,7 @@ def _argument_parser() -> argparse.ArgumentParser:
         )
     )
     parser.add_argument("--sp", required=True, type=Path, help="SP PDF to judge")
+    parser.add_argument("--output", type=Path, help="Optional JSON measurement report path")
     parser.add_argument(
         "--permit",
         required=True,
@@ -574,6 +576,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (BenchmarkInputError, BenchmarkSafetyError, OfflineProviderBlocked) as exc:
         print(f"benchmark failed: {exc}", file=sys.stderr)
         return 2
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     json.dump(report, sys.stdout, ensure_ascii=False, indent=2)
     sys.stdout.write("\n")
     return 0

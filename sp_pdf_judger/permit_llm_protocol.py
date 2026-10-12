@@ -50,7 +50,7 @@ class GroundedGroupResponse(BaseModel):
     reason: str = Field(min_length=1)
 
 
-PERMIT_GROUP_BATCH_PROTOCOL_VERSION = "permit-group-batch-v1"
+PERMIT_GROUP_BATCH_PROTOCOL_VERSION = "permit-group-batch-v4-semantic-quote-contract"
 _INVALID_BATCH_WIRE_STATUS = "__invalid_batch_wire_item__"
 _WIRE_SCALAR_TYPES = (str, int, float, bool, type(None))
 
@@ -59,6 +59,13 @@ class GroundedGroupBatchItem(GroundedGroupResponse):
     """One fully validated result in a grouped batch response."""
 
     group_id: str = Field(min_length=1)
+
+
+class GroundedGroupBatchSchema(BaseModel):
+    """Strict generation contract; never send the tolerant decoder as a schema."""
+
+    model_config = ConfigDict(extra="forbid")
+    items: list[GroundedGroupBatchItem]
 
 
 class GroundedConditionDecisionWire(BaseModel):
@@ -315,6 +322,9 @@ def _candidate_payload(candidate) -> dict:
 
 
 def _condition_payload(condition) -> dict:
+    quote = str(getattr(condition, "quote", "") or "")
+    if "\n" in quote or "\r" in quote:
+        quote = " ".join(quote.split())
     return {
         "condition_id": str(getattr(condition, "condition_id", "") or ""),
         "evidence_id": str(getattr(condition, "evidence_id", "") or ""),
@@ -327,7 +337,8 @@ def _condition_payload(condition) -> dict:
         "lower_inclusive": bool(getattr(condition, "lower_inclusive", False)),
         "upper_inclusive": bool(getattr(condition, "upper_inclusive", False)),
         "children": list(getattr(condition, "children", ()) or ()),
-        "quote": str(getattr(condition, "quote", "") or ""),
+        # Wire-only layout cleanup; original source evidence is immutable.
+        "quote": quote,
         "stage_key": str(getattr(condition, "stage_key", "") or ""),
         "test_key": str(getattr(condition, "test_key", "") or ""),
         "metric_key": str(getattr(condition, "metric_key", "") or ""),
@@ -353,12 +364,18 @@ def _fact_payload(fact) -> dict:
     }
 
 
-def _execution_payload(execution) -> dict:
+def _execution_payload(execution, condition=None) -> dict:
+    kind = getattr(condition, "kind", None)
+    semantic = getattr(execution, "status", None) == "hold" and (
+        kind == "unparsed" or (kind == "qualitative" and
+        getattr(execution, "reason_code", None) in {"qualifier_missing", "fact_missing"})
+    )
     return {
         "condition_id": str(getattr(execution, "condition_id", "") or ""),
         "status": str(getattr(execution, "status", "") or ""),
         "fact_ids": list(getattr(execution, "fact_ids", ()) or ()),
         "reason_code": str(getattr(execution, "reason_code", "") or ""),
+        "semantic_review_required": semantic,
     }
 
 
@@ -381,6 +398,8 @@ def _batch_payload(group) -> dict:
 
 def build_group_payload(*, group, candidates, conditions, executions) -> dict[str, Any]:
     """Return the canonical source-ID-bound payload for one permit group."""
+    conditions = tuple(conditions)
+    by_condition = {condition.condition_id: condition for condition in conditions}
     observation_facts = [
         fact
         for fact in (getattr(group, "facts", ()) or ())
@@ -399,7 +418,8 @@ def build_group_payload(*, group, candidates, conditions, executions) -> dict[st
         "conditions": [_condition_payload(condition) for condition in conditions],
         "facts": [_fact_payload(fact) for fact in observation_facts],
         "deterministic_executions": [
-            _execution_payload(execution) for execution in executions
+            _execution_payload(execution, by_condition.get(execution.condition_id))
+            for execution in executions
         ],
     }
 
@@ -420,6 +440,9 @@ selected_evidence_id에는 제시된 후보의 evidence_id만 쓴다.
 condition_id와 fact_ids는 제시된 ID만 사용한다. 같은 관측 fact를 근거 없이 반복 사용하지 않는다.
 quote는 해당 condition의 quote를 글자 그대로 복사한다. 새로운 기준이나 근거를 만들지 않는다.
 결정적 실행이 fail 또는 hold인 구조화 조건은 모델 판단으로 pass로 바꾸지 않는다.
+단, semantic_review_required=true인 hold는 코드가 의미를 해석하지 못했다는 뜻이지 최종 보류가 아니다.
+이 조건은 facts의 실제 결과와 허가서 원문을 직접 비교해 판정한다. 코드의 빈 fact_ids를 결과 누락으로 오해하지 않는다.
+허가서에 없는 추가 확인 절차를 요구하지 않는다. 결과가 조건을 명확히 입증하면 pass, 위반하면 fail, 필요한 사실이 실제로 없거나 모호할 때만 hold이다.
 애매한 의미 조건만 SP 결과 근거로 판단하고, 입증되지 않으면 hold로 둔다.
 status는 모든 조건의 우선순위 fail > hold > pass에 따라 각각
 {FAIL_LABEL}, {HOLD_LABEL}, {PASS_LABEL} 중 하나를 쓴다.
@@ -448,8 +471,18 @@ selected_evidence_id에는 해당 그룹에 제시된 후보 ID만 쓰고, manda
 condition_id와 fact_ids는 해당 그룹에 제시된 ID만 사용하며 같은 관측 fact를 근거 없이 반복 사용하지 않는다.
 quote는 조건 원문을 글자 그대로 복사하고 새로운 기준이나 근거를 만들지 않는다.
 결정적 실행이 fail 또는 hold인 구조화 조건은 모델 판단으로 pass로 바꾸지 않는다.
+단, semantic_review_required=true인 hold는 코드가 의미를 해석하지 못했다는 뜻이지 최종 보류가 아니다.
+이 조건은 facts의 실제 결과와 허가서 원문을 직접 비교해 판정한다. 코드의 빈 fact_ids를 결과 누락으로 오해하지 않는다.
+허가서에 없는 추가 확인 절차를 요구하지 않는다. 결과가 조건을 명확히 입증하면 pass, 위반하면 fail, 필요한 사실이 실제로 없거나 모호할 때만 hold이다.
+같은 묶음에 여러 결과가 있으면 각각 확인하고, 판정에 필요한 모든 결과의 fact_id를 포함한다.
 애매한 의미 조건만 SP 결과 근거로 판단하고, 입증되지 않으면 hold로 둔다.
-각 status는 fail > hold > pass 우선순위로 {FAIL_LABEL}, {HOLD_LABEL}, {PASS_LABEL} 중 하나를 쓴다.
+items의 각 항목에는 group_id, selected_evidence_id, decisions, status, reason을 모두 포함한다.
+decisions의 각 항목에는 condition_id, status, fact_ids, quote를 모두 포함한다.
+decisions[*].status는 소문자 영문 pass, fail, hold 중 하나이며 null이나 생략을 허용하지 않는다.
+items[*].status는 조건의 fail > hold > pass 우선순위에 따라
+{FAIL_LABEL}, {HOLD_LABEL}, {PASS_LABEL} 중 하나를 쓴다. 이 필드에는 영문 pass/fail/hold를 쓰지 않는다.
+items[*].reason에는 허가서 조건과 SP 결과의 일치·불일치 또는 부족한 근거를 설명하는 비어 있지 않은 한국어 문장을 쓴다.
+판정이나 이유를 null로 반환하지 않는다. 근거 부족은 hold와 구체적인 이유로 표현한다.
 응답은 items 배열을 가진 스키마에 맞는 JSON만 출력한다.
 입력 JSON:
 {input_json}"""

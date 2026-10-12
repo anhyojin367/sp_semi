@@ -61,7 +61,8 @@ _MESSAGES = {
 
 @contextmanager
 def clova_request_context(progress=None, cache_dir: Path | None = None):
-    token = _CONTEXT.set({"progress": progress, "cache_dir": cache_dir})
+    token = _CONTEXT.set({"progress": progress, "cache_dir": cache_dir,
+                         "metrics": {"http_attempts": 0, "retries": 0, "cache_hits": 0}})
     try:
         yield
     finally:
@@ -70,6 +71,23 @@ def clova_request_context(progress=None, cache_dir: Path | None = None):
 
 def response_cache_dir():
     return (_CONTEXT.get() or {}).get("cache_dir")
+
+
+def request_metrics():
+    """Non-secret request-local counters; logical calls may include cache hits."""
+    return dict((_CONTEXT.get() or {}).get("metrics") or
+                {"http_attempts": 0, "retries": 0, "cache_hits": 0})
+
+
+def record_request_event(event):
+    metrics = (_CONTEXT.get() or {}).get("metrics")
+    if metrics is not None and event in metrics:
+        metrics[event] += 1
+
+
+def report_response_cache_hit():
+    record_request_event("cache_hits")
+    _progress("CLOVA 동일 요청의 저장 응답 재사용 · API 호출 없음")
 
 
 def _progress(message):
@@ -191,6 +209,9 @@ def completion_with_backoff(client, request, *, max_attempts: int | None = None)
             gate["next"] = time.monotonic() + gate["interval"]
             kwargs = dict(request, timeout=min(REQUEST_TIMEOUT_SECONDS, max(.1, deadline - time.monotonic())))
             try:
+                record_request_event("http_attempts")
+                if attempt:
+                    record_request_event("retries")
                 completions = client.chat.completions
                 raw_api = getattr(completions, "with_raw_response", None)
                 if raw_api is not None:

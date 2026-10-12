@@ -7,6 +7,27 @@ from pathlib import Path
 import pytest
 
 m = importlib.import_module("json추출")
+
+
+def test_repeated_manufacturing_sections_after_signature_keep_their_own_stage():
+    pages = [m.RawPage(1, "5. 완제의약품\n5.1 항원바이알 정보\n제조번호 LOT-A\n"
+                          "5.2 항원바이알 시험\n성상\n시험기준 맑음\n시험결과 맑음\n"
+                          "6. 확인/서명\n서명 승인자", []),
+             m.RawPage(2, "5. 완제의약품\n5.1 항원바이알 정보\n제조번호 LOT-B\n"
+                          "5.2 항원바이알 시험\n성상\n시험기준 맑음\n시험결과 탁함", [])]
+    items = m.Normalizer().run(pages)
+    rows = m.RecordExtractor().run(m.BlockBuilder().run(items, m.SectionBuilder().run(items)))
+    tests = [row for row in rows if row.record_type == "test"]
+    assert len(tests) == 2
+    assert [row.section_title for row in tests] == ["항원바이알 시험", "항원바이알 시험"]
+    assert "탁함" in tests[1].result
+    assert [row.page_start for row in tests] == [1, 2]
+
+
+def test_repeated_heading_support_does_not_promote_unknown_backward_data():
+    normalizer = m.Normalizer()
+    items = normalizer._normalize_text("6. 확인/서명\n1.2 새로운문장\n1 mg", 1)
+    assert [x.meta["number"] for x in items if x.type == "heading"] == ["6"]
 HEADER = [["", "Ver. 4.0\n(2023.12.06)\n6/31 페이지", ""],
           ["16", "6", "/31 페이지"]]
 

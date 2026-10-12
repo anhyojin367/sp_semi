@@ -25,6 +25,7 @@ from .utils import clean_text
 from .permit_llm_protocol import (
     PERMIT_GROUP_BATCH_PROTOCOL_VERSION,
     GroundedGroupBatchResponse,
+    GroundedGroupBatchSchema,
     GroundedGroupResponse,
     GroundedPermitResponse,
     build_group_batch_prompt,
@@ -34,7 +35,7 @@ from .permit_llm_protocol import (
     parse_candidates,
     repair_contract,
 )
-from .permit_group_batching import PermitGroupBatchRequest
+from .permit_group_batching import PermitGroupBatchRequest, index_group_batch_response
 
 
 _PLACEHOLDER_CLOVA_API_KEYS = {"YOUR_CLOVA_API_KEY", "YOUR_API_KEY"}
@@ -148,12 +149,20 @@ class ClovaJudgeClient:
         *,
         requests: Sequence[PermitGroupBatchRequest],
     ) -> GroundedGroupBatchResponse | None:
-        """Issue exactly one provider attempt for a nonempty group batch."""
+        """One logical request; bounded transport retry only for transient failures."""
         requests = tuple(requests)
         if not requests or not self.enabled or self.client is None:
             return None
 
         prompt = build_group_batch_prompt(requests)
+
+        def validate_batch(response):
+            indexed = index_group_batch_response(requests, response)
+            errors = {item.error_code for item in indexed.values() if item.error_code}
+            if errors:
+                # Only safe contract codes: never expose provider text or keys.
+                raise ValueError("Invalid permit batch: " + ", ".join(sorted(errors)))
+
         try:
             self.call_count += 1
             result = request_structured_response(
@@ -161,10 +170,13 @@ class ClovaJudgeClient:
                 model=self.model,
                 prompt=prompt,
                 response_model=GroundedGroupBatchResponse,
+                response_schema_model=GroundedGroupBatchSchema,
+                response_validator=validate_batch,
                 max_completion_tokens=self.max_completion_tokens,
                 use_schema=True,
-                max_provider_attempts=1,
+                max_provider_attempts=3,
             )
+            validate_batch(result)
         except Exception as exc:
             error_type = type(exc).__name__
             self.last_error = f"Permit group batch request failed: {error_type}"
@@ -179,14 +191,16 @@ class ClovaJudgeClient:
             print(f"[LLM_GROUP_BATCH_JUDGE_ERROR] {error_type}")
             if isinstance(exc, ClovaServiceError):
                 raise
-            return None
+            # A malformed service response is not a document HOLD, and must
+            # not publish a completed review or success/cache counters.
+            raise ClovaServiceError("response") from None
 
         self.success_count += 1
         self.last_error = ""
         self.permit_audit.extend(
             {
                 "group_id": request.group_id,
-                "event": "group_batch_response_parsed",
+                "event": "group_batch_response_validated",
             }
             for request in requests
         )

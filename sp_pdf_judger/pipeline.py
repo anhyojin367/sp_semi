@@ -13,6 +13,7 @@ from datetime import date
 from pathlib import Path
 import fitz
 from .config import FAIL_LABEL, HOLD_LABEL, PASS_LABEL
+from .clova_transport import request_metrics
 from .domain_details import DomainDetailProfile, DomainDetailStore
 from .extractor import extract_records
 from .extraction_runtime import read_extraction_report, validate_extraction_report
@@ -21,11 +22,13 @@ from .judgement import JudgeEngine
 from .llm import ClovaExecutionSettings, ClovaJudgeClient
 from .permit_catalog import ResolvedPermit, permit_hash_map, resolve_permits
 from .permit_group_batching import (
+    MAX_BATCH_PROMPT_CHARS,
     index_group_batch_response,
     make_group_batch_request,
     partition_group_batch_requests,
 )
 from .permit_grouping import build_permit_groups
+from .permit_llm_protocol import build_group_batch_prompt
 from .permit_pdf_store import PermitPdfStore
 from .preview import render_first_page
 from .rag import UcumRagStore
@@ -826,6 +829,7 @@ def _judge_deterministic_first_tests(
     }
 
     calls_before = int(getattr(pipeline.llm_client, "call_count", 0) or 0)
+    transport_before = request_metrics()
     evaluations_by_position: dict[int, Evaluation] = {}
     group_audit: list[dict | None] = [None] * len(groups)
     path_counts = {
@@ -888,6 +892,7 @@ def _judge_deterministic_first_tests(
             not group.candidate_evidence_ids
             and group.blocker_code is None
             and preflight_reason is None
+            and not getattr(pipeline.judge_engine.permit_policy, "authoritative", False)
         ):
             path_counts["primary_fallback"] += 1
             primary_status = (
@@ -951,6 +956,54 @@ def _judge_deterministic_first_tests(
         )
 
     attempted_batch_sizes: list[int] = []
+    # Build the same complete plan online and offline. No live API is needed
+    # to measure batching, and disabled credentials must not imply saved calls.
+    request_pairs = [
+        (
+            make_group_batch_request(
+                group=prepared.group,
+                candidates=prepared.candidates,
+                conditions=prepared.conditions,
+                executions=prepared.executions,
+            ),
+            (group_index, group, record_positions, prepared),
+        )
+        for group_index, group, record_positions, prepared in queued_groups
+    ]
+    oversized = []
+    bounded_pairs = []
+    compacted_candidates = sum(
+        sum(count - 1 for count in request.payload.get("equivalent_candidate_counts", {}).values())
+        for request, _ in request_pairs
+    )
+    for request, queued in request_pairs:
+        prompt_chars = len(build_group_batch_prompt((request,)))
+        if prompt_chars <= MAX_BATCH_PROMPT_CHARS:
+            bounded_pairs.append((request, queued))
+            continue
+        group_index, group, record_positions, prepared = queued
+        oversized.append({"group_id": group.group_id, "prompt_chars": prompt_chars})
+        verdict = pipeline.judge_engine.resolve_prepared_permit_group(
+            prepared, None, missing_reason="llm_request_too_large",
+        )
+        record_verdict(group_index, group, record_positions, verdict,
+                       classification_path="hold_without_llm")
+        path_counts["ambiguous_llm"] -= 1
+        path_counts["hold_without_llm"] += 1
+    request_pairs = bounded_pairs
+    queued_groups = [queued for _, queued in request_pairs]
+    queued_by_request_identity = {
+        id(request): queued for request, queued in request_pairs
+    }
+    batches = partition_group_batch_requests(
+        tuple(request for request, _queued in request_pairs)
+    )
+    progress(
+        f"허가서 비교 계획 · 시험행 {len(test_positions)}개 → 묶음 {len(groups)}개 · "
+        f"코드 판정 {path_counts['deterministic']}개 · "
+        f"대조 확인 필요 {path_counts['hold_without_llm']}개 · "
+        f"CLOVA 예정 {len(batches)}요청 ({len(queued_groups)}묶음)"
+    )
     client = pipeline.llm_client
     batch_method = getattr(client, "explain_permit_group_batch_once", None)
     batch_client_available = bool(
@@ -973,24 +1026,6 @@ def _judge_deterministic_first_tests(
                 classification_path=prepared.gate.path,
             )
     elif queued_groups:
-        request_pairs = [
-            (
-                make_group_batch_request(
-                    group=prepared.group,
-                    candidates=prepared.candidates,
-                    conditions=prepared.conditions,
-                    executions=prepared.executions,
-                ),
-                (group_index, group, record_positions, prepared),
-            )
-            for group_index, group, record_positions, prepared in queued_groups
-        ]
-        queued_by_request_identity = {
-            id(request): queued for request, queued in request_pairs
-        }
-        batches = partition_group_batch_requests(
-            tuple(request for request, _queued in request_pairs)
-        )
         for batch_index, batch in enumerate(batches, 1):
             attempted_batch_sizes.append(len(batch))
             progress(f"허가서 의미 판정 묶음 {batch_index}/{len(batches)}")
@@ -1063,8 +1098,18 @@ def _judge_deterministic_first_tests(
         "permit_group_path_counts": path_counts,
         "permit_group_batch_count": len(attempted_batch_sizes),
         "permit_group_batch_sizes": attempted_batch_sizes,
+        "permit_group_planned_batch_count": len(batches),
+        "permit_group_planned_batch_sizes": [len(batch) for batch in batches],
+        "permit_group_planned_prompt_chars": [len(build_group_batch_prompt(batch)) for batch in batches],
+        "permit_group_compacted_candidate_count": compacted_candidates,
+        "permit_group_oversized_count": len(oversized),
+        "permit_group_oversized": oversized,
         "permit_group_provider_calls": provider_calls,
-        "permit_group_estimated_saved_calls": max(0, len(test_positions) - provider_calls),
+        "permit_group_transport": {key: count - transport_before[key]
+                                   for key, count in request_metrics().items()},
+        # This is a planning estimate, not measured paid HTTP requests or a
+        # completed-review count. Structural HOLDs remain explicitly reported.
+        "permit_group_estimated_saved_calls": max(0, len(test_positions) - len(batches)),
         "permit_group_audit": [item for item in group_audit if item is not None],
     }
     return (
@@ -1191,6 +1236,7 @@ class DocumentJudgePipeline:
         extracted_records: list[ExtractedRecord] | None = None,
         static_result: ProcessingResult | None = None,
         progress_callback=None,
+        primary_tests_only: bool = False,
     ) -> ProcessingResult:
         progress = progress_callback or (lambda message: None)
         progress("문서 및 MD 규칙 확인")
@@ -1285,8 +1331,8 @@ class DocumentJudgePipeline:
         result_normalizations = []
         unit_normalizations = []
         priority_general_applied: list[dict] = []
-        grouped_metadata: dict = {}
-        deterministic_first = _deterministic_first_enabled(self)
+        grouped_metadata: dict = {"test_evaluation_mode": "primary_only" if primary_tests_only else "standard"}
+        deterministic_first = _deterministic_first_enabled(self) and not primary_tests_only
         if deterministic_first:
             evaluations, result_normalizations, grouped_metadata = (
                 _judge_deterministic_first_tests(
@@ -1316,7 +1362,10 @@ class DocumentJudgePipeline:
                 normalized, result_alias = normalize_record_result(
                     normalized, rule_book, rule_product
                 )
-                evaluation = self.judge_engine.judge_record(normalized)
+                evaluation = (
+                    self.judge_engine.judge_record_primary(normalized)
+                    if primary_tests_only else self.judge_engine.judge_record(normalized)
+                )
                 if result_alias:
                     result_normalizations.append(result_alias)
                     evaluation.reason = (evaluation.reason or "") + f"\nMD 결과 표기 사전: '{record.result}' → '{normalized.result}' ({result_alias['reason']})"

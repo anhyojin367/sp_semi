@@ -441,15 +441,17 @@ def test_missing_member_result_keeps_the_whole_group_on_hold(
     assert result.metadata["permit_group_path_counts"]["hold_without_llm"] == 1
 
 
-def test_genuine_permit_not_found_preserves_primary_record_verdict(
+@pytest.mark.parametrize("authoritative", [True, False])
+def test_missing_permit_match_cannot_pass_an_authoritative_review(
     quiet_pipeline,
     tmp_path,
+    authoritative,
 ):
     pdf = tmp_path / "not-found.pdf"
     _write_pdf(pdf)
     pipeline, store, client = quiet_pipeline(
         tmp_path,
-        TARGET_POLICY,
+        replace(TARGET_POLICY, authoritative=authoritative),
         _numeric_condition(),
     )
     store.search = lambda *_args, **_kwargs: []
@@ -462,12 +464,15 @@ def test_genuine_permit_not_found_preserves_primary_record_verdict(
     )
 
     evaluation = _test_evaluations(result)[0]
-    assert evaluation.final_status == PASS_LABEL
-    assert evaluation.source == "rule_before"
+    assert evaluation.final_status == (HOLD_LABEL if authoritative else PASS_LABEL)
+    assert evaluation.source == ("permit_group_hold" if authoritative else "rule_before")
     assert evaluation.result == "적합"
     assert evaluation.permit_group_id
-    assert evaluation.permit_group_path == "primary_fallback"
-    assert result.metadata["permit_group_path_counts"]["primary_fallback"] == 1
+    assert evaluation.permit_group_path == ("hold_without_llm" if authoritative else "primary_fallback")
+    assert result.metadata["permit_group_path_counts"]["primary_fallback"] == int(not authoritative)
+    if authoritative:
+        assert not evaluation.comparison_completed
+        assert "허가" in evaluation.reason
     assert client.call_count == 0
 
 
@@ -890,6 +895,20 @@ def _synthetic_group_shape(store, modes):
     return groups, audits, records
 
 
+def test_sp_baseline_uses_local_tests_before_authoritative_group_review(
+    quiet_pipeline, monkeypatch, tmp_path,
+):
+    pdf = tmp_path / "baseline.pdf"
+    _write_pdf(pdf)
+    pipeline, _store, client = quiet_pipeline(tmp_path, LEGACY_POLICY, _numeric_condition())
+    monkeypatch.setattr(pipeline.judge_engine, "judge_record", lambda *_: pytest.fail("row LLM path"))
+    result = pipeline.run(pdf, extracted_records=[_record(1, "적합")],
+                          static_result=_static(pdf), primary_tests_only=True)
+    assert client.call_count == 0
+    assert len(_test_evaluations(result)) == 1
+    assert result.metadata["test_evaluation_mode"] == "primary_only"
+
+
 def test_92_group_shape_uses_nine_batches_and_preserves_classification_counts(
     quiet_pipeline,
     monkeypatch,
@@ -931,8 +950,8 @@ def test_92_group_shape_uses_nine_batches_and_preserves_classification_counts(
     assert result.metadata["permit_group_path_counts"] == {
         "deterministic": 11,
         "ambiguous_llm": 53,
-        "hold_without_llm": 27,
-        "primary_fallback": 1,
+        "hold_without_llm": 28,
+        "primary_fallback": 0,
     }
     assert sum(result.metadata["permit_group_path_counts"].values()) == 92
     assert result.metadata["permit_group_count"] == 92
@@ -1013,6 +1032,35 @@ def test_disabled_client_holds_ambiguous_groups_without_attempting_batches(
         "hold_without_llm": 0,
         "primary_fallback": 0,
     }
+    assert result.metadata["permit_group_planned_batch_sizes"] == [2]
+    assert result.metadata["permit_group_planned_batch_count"] == 1
+    assert result.metadata["permit_group_planned_prompt_chars"][0] > 0
+    # Disabled API is not a saving: report the plan, not a fictitious zero-call review.
+    assert result.metadata["permit_group_estimated_saved_calls"] == 1
+
+
+def test_oversized_group_does_not_send_huge_request_or_pass(quiet_pipeline, monkeypatch, tmp_path):
+    from sp_pdf_judger.permit_group_batching import PermitGroupBatchRequest
+    pdf = tmp_path / "oversized.pdf"
+    _write_pdf(pdf)
+    pipeline, store, client = quiet_pipeline(tmp_path, TARGET_POLICY, _semantic_condition())
+    groups, audits, records = _synthetic_group_shape(store, ["ambiguous", "ambiguous"])
+    monkeypatch.setattr(pipeline_module, "build_permit_groups", lambda *a, **k: (groups, audits))
+    make = pipeline_module.make_group_batch_request
+    def sized(**kwargs):
+        request = make(**kwargs)
+        if request.group_id == "group-0":
+            return PermitGroupBatchRequest(request.group_id, request.payload, request.serialized_payload + " " * 70000)
+        return request
+    monkeypatch.setattr(pipeline_module, "make_group_batch_request", sized)
+    result = pipeline.run(pdf, extracted_records=records, static_result=_static(pdf))
+    evaluations = _test_evaluations(result)
+    assert evaluations[0].final_status == HOLD_LABEL
+    assert not evaluations[0].comparison_completed
+    assert "llm_request_too_large" in evaluations[0].reason
+    assert client.batch_sizes == [1]
+    assert result.metadata["permit_group_oversized_count"] == 1
+    assert result.metadata["permit_group_planned_batch_count"] == 1
 
 
 def test_batch_service_failure_aborts_result_publication(
@@ -1057,6 +1105,46 @@ def test_batch_service_failure_aborts_result_publication(
     assert published == []
     assert client.batch_sizes == [1]
     assert client.singleton_calls == 0
+
+
+def test_malformed_real_client_response_aborts_before_processing_result(
+    quiet_pipeline, monkeypatch, tmp_path,
+):
+    from sp_pdf_judger.llm import ClovaJudgeClient
+    from sp_pdf_judger.clova_transport import clova_request_context
+
+    pdf = tmp_path / "malformed-batch.pdf"
+    _write_pdf(pdf)
+    pipeline, store, _ = quiet_pipeline(tmp_path, TARGET_POLICY, _semantic_condition())
+    groups, audits, records = _synthetic_group_shape(store, ["ambiguous"])
+    monkeypatch.setattr(pipeline_module, "build_permit_groups", lambda *a, **k: (groups, audits))
+    monkeypatch.setattr("sp_pdf_judger.clova_transport._GATES", {})
+    monkeypatch.delenv("CLOVA_RESPONSE_CACHE_DIR", raising=False)
+    response = {"items": [{"group_id": groups[0].group_id,
+        "selected_evidence_id": "permit-evidence", "decisions": [],
+        "status": "pass", "reason": None}]}
+    provider = SimpleNamespace(create=lambda **kwargs: SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(response)))]))
+    client = ClovaJudgeClient(execution_settings=("", "fixture", ""))
+    client.client = SimpleNamespace(chat=SimpleNamespace(completions=provider))
+    client.enabled = True
+    pipeline.llm_client = pipeline.judge_engine.llm_client = client
+    published = []
+    original_result = pipeline_module.ProcessingResult
+
+    def track_result(*args, **kwargs):
+        published.append(True)
+        return original_result(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline_module, "ProcessingResult", track_result)
+    cache = tmp_path / "responses"
+    with clova_request_context(cache_dir=cache):
+        with pytest.raises(ClovaServiceError) as failed:
+            pipeline.run(pdf, extracted_records=records, static_result=_static(pdf))
+    assert failed.value.kind == "response"
+    assert client.call_count == 1 and client.success_count == 0
+    assert not published
+    assert not list(cache.glob("*.json"))
 
 
 def test_duplicate_order_idx_rows_fan_out_by_distinct_record_position(

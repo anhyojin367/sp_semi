@@ -210,8 +210,18 @@ def test_shipped_dongkook_sky_covione_does_not_widen_sk_policy_scope():
     assert result.paths == ()
 
 
-def test_submission_linked_wrong_company_keeps_legacy_mode(tmp_path):
-    """A linked PDF does not bypass the exact company/product policy boundary."""
+def test_linked_upload_preserves_an_explicit_existing_legacy_catalog_policy(tmp_path):
+    package = _catalog(tmp_path, sha256=hashlib.sha256(b"permit").hexdigest(),
+                       companies=["Existing"], products=["Existing"], evaluation_mode="legacy")
+    uploaded = tmp_path / "uploaded.pdf"
+    uploaded.write_bytes(b"new linked permit")
+    result = resolve_submission_permits([uploaded], "Existing", "Existing", package)
+    assert result.policy.evaluation_mode == "legacy"
+    assert result.paths == (uploaded.resolve(),)
+
+
+def test_named_product_upload_keeps_existing_authoritative_legacy_review(tmp_path):
+    """Ordinary upload must not silently opt into experimental condition execution."""
     linked = tmp_path / "uploaded-permit.pdf"
     linked.write_bytes(b"linked permit")
 
@@ -225,6 +235,7 @@ def test_submission_linked_wrong_company_keeps_legacy_mode(tmp_path):
     assert result.policy is not None
     assert result.policy.policy_id == "submission-linked"
     assert result.policy.evaluation_mode == "legacy"
+    assert resolve_permits([], "동국바이오사이언스", "스카이코비원멀티주").policy is None
 
 
 def test_mapped_submission_link_uses_safe_deterministic_policy_only_with_exact_id(
@@ -305,18 +316,20 @@ def test_submission_linked_sk_sky_covione_inherits_grouped_mode(tmp_path):
     assert result.policy.evaluation_mode == "deterministic_first"
 
 
-def test_submission_linked_non_target_keeps_legacy_mode(tmp_path):
+@pytest.mark.parametrize("company,product", [("처음보는회사", "처음보는제품"), (None, None)])
+def test_submission_linked_unseen_product_keeps_authoritative_legacy(tmp_path, company, product):
     linked = tmp_path / "other-permit.pdf"
     linked.write_bytes(b"linked permit")
 
     result = resolve_submission_permits(
         [linked],
-        "동국바이오사이언스",
-        "다른제품",
+        company,
+        product,
     )
 
     assert result.policy is not None
     assert result.policy.evaluation_mode == "legacy"
+    assert result.policy.authoritative is True
 
 
 def test_submission_linked_non_target_catalog_parse_error_does_not_fail_closed(

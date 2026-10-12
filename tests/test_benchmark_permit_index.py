@@ -187,8 +187,10 @@ def test_run_benchmark_reports_cold_warm_grouping_and_zero_provider_calls(
     report = benchmark.run_benchmark(
         sp_pdf=sp_pdf,
         permit_pdf=permit,
-        company="Benchmark Company",
-        product="Benchmark Product",
+        # The grouping benchmark must use an explicit grouped catalog policy.
+        # An ordinary upload is not allowed to opt into grouping implicitly.
+        company="SK bioscience",
+        product="스카이코비원멀티주",
     )
 
     assert report["offline"] == {
@@ -212,3 +214,18 @@ def test_run_benchmark_reports_cold_warm_grouping_and_zero_provider_calls(
         assert sum(grouped["path_counts"].values()) == 1
         assert grouped["provider_calls"] == 0
         assert grouped["estimated_saved_calls"] == 1
+
+
+def test_group_benchmark_rejects_ordinary_upload_instead_of_overriding_policy(tmp_path):
+    sp_pdf = tmp_path / "sp.pdf"
+    permit = tmp_path / "permit.pdf"
+    sp_pdf.write_bytes(b"synthetic SP bytes")
+    permit.write_bytes(b"synthetic permit bytes")
+
+    with pytest.raises(benchmark.BenchmarkInputError, match="did not select grouped evaluation"):
+        benchmark.run_benchmark(
+            sp_pdf=sp_pdf,
+            permit_pdf=permit,
+            company="Benchmark Company",
+            product="Benchmark Product",
+        )

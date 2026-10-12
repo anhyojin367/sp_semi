@@ -300,6 +300,9 @@ def resolve_submission_permits(
             evaluation_mode=str(
                 target_entry.get("evaluation_mode", "legacy")
                 if target_entry is not None
+                # Linking a PDF does not opt an existing/unseen product into
+                # experimental condition execution. Preserve authoritative
+                # semantic review unless an exact policy selected grouping.
                 else "legacy"
             ),
         )

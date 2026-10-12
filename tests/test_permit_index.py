@@ -82,6 +82,27 @@ def _config(**changes) -> PermitIndexConfig:
     return PermitIndexConfig(**values)
 
 
+def test_atomic_publish_temporary_name_is_no_longer_than_final_entry(monkeypatch, tmp_path):
+    import sp_pdf_judger.permit_index as module
+    monkeypatch.setenv("SP_PERMIT_INDEX_DIR", str(tmp_path / "cache"))
+    pdf = tmp_path / "permit.pdf"
+    pdf.write_bytes(b"fixture")
+    digest = _sha(pdf)
+    real = module.tempfile.NamedTemporaryFile
+    def windows_length_checked(**kwargs):
+        # On Windows an otherwise legal final entry near MAX_PATH must not
+        # fail because the atomic temporary filename is longer than it.
+        assert len(kwargs["prefix"]) + 8 + len(kwargs["suffix"]) <= 69
+        return real(**kwargs)
+    monkeypatch.setattr(module.tempfile, "NamedTemporaryFile", windows_length_checked)
+    first = load_or_build_permit_index(pdf_path=pdf, pdf_sha256=digest, policy=POLICY,
+                                      builder=lambda: _snapshot(digest), config=_config())
+    assert first.snapshot is not None and first.failure_code is None
+    second = load_or_build_permit_index(pdf_path=pdf, pdf_sha256=digest, policy=POLICY,
+                                       builder=lambda: pytest.fail("warm rebuilt"), config=_config())
+    assert second.cache_hit is True
+
+
 def test_root_override_and_production_default_are_not_repo_or_temp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1618,6 +1618,7 @@ class Normalizer:
     def __init__(self):
         self._idx = 0
         self._last_section_number: Optional[str] = None
+        self._seen_heading_identities: set[Tuple[str, str]] = set()
         self.page_furniture: List[Dict[str, Any]] = []
 
     def _separate_page_furniture(self, matrix, text, page_num, top=None, bbox=None):
@@ -1758,8 +1759,16 @@ class Normalizer:
             if not line:
                 continue
             heading = detect_heading(line, prev_section_number=prev_section_number)
+            if heading is None:
+                # Long submissions can append another batch/section after the
+                # signature. Accept an exact heading already witnessed in this
+                # document, without promoting arbitrary backward numeric data.
+                repeated = detect_heading(line)
+                if repeated is not None and repeated[:2] in self._seen_heading_identities:
+                    heading = repeated
             if heading:
                 n, t, d = heading
+                self._seen_heading_identities.add((n, t))
                 if n == "5.2" and t == "시험확인시험":
                     out.append(self._make_item("heading", page_num, f"{n} 시험", {"number": n, "title": "시험", "depth": d}))
                     prev_section_number = n

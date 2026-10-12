@@ -17,6 +17,21 @@ SKY_POLICY = PermitPolicy(
 )
 
 
+def test_repeated_stage_matching_reuses_bounded_pure_normalization(monkeypatch):
+    import sp_pdf_judger.permit_pdf_store as module
+    from unittest.mock import Mock
+    normalizer = Mock(wraps=module.normalize_permit_heading)
+    monkeypatch.setattr(module, "normalize_permit_heading", normalizer)
+    stage = "처음방문회사 Component Z 중간체 원액"
+    score = module._stage_match_score(stage, stage)
+    calls = normalizer.call_count
+    for _ in range(100):
+        assert module._stage_match_score(stage, stage) == score == 100
+    assert normalizer.call_count == calls
+    assert module._stage_match_score(stage, "다른 단계") == 0
+    assert module._stage_match_score.cache_info().maxsize == 8192
+
+
 def test_moved_chunk_preserves_legacy_constructor_defaults_and_search_type():
     # Break caught: moving the dataclass drops positional defaults or splits its identity.
     from sp_pdf_judger.permit_models import PermitChunk as StableChunk

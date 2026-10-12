@@ -94,14 +94,66 @@ def test_partition_measures_the_final_prompt_against_60000_characters():
     )
 
 
-def test_oversized_single_group_is_emitted_once_without_truncation():
+def test_oversized_single_group_is_rejected_without_truncation():
     request = _request("oversized", 70_000)
 
-    batches = partition_group_batch_requests((request,))
+    with pytest.raises(ValueError, match="oversized"):
+        partition_group_batch_requests((request,))
+    assert len(request.payload["padding"]) == 70_000
 
-    assert batches == ((request,),)
-    assert batches[0][0].serialized_payload == request.serialized_payload
-    assert len(build_group_batch_prompt(batches[0])) > MAX_BATCH_PROMPT_CHARS
+
+def test_exact_repeated_permit_candidates_are_compacted_but_conflicts_remain():
+    from dataclasses import replace
+    from decimal import Decimal
+    from sp_pdf_judger.permit_models import PermitChunk, PermitCondition
+    base = PermitChunk("permit.pdf", 1, "1.1", "시험", "최소 21일", 1, 1,
+                       normalized_stage_path="Stage A", normalized_test_name="기간시험",
+                       evidence_id="e0")
+    condition = PermitCondition("c0", "e0", 0, "compare", ">=", Decimal(21), "day",
+                                None, None, True, True, (), "최소 21일", "Stage A", "기간시험", "duration")
+    candidates = [replace(base, evidence_id=f"e{i}", page_number=i+1, page_start=i+1, page_end=i+1)
+                  for i in range(300)]
+    conditions = [replace(condition, condition_id=f"c{i}", evidence_id=f"e{i}") for i in range(300)]
+    candidates.append(replace(base, evidence_id="conflict", text="최소 28일"))
+    conditions.append(replace(condition, condition_id="different", evidence_id="conflict", value=Decimal(28), quote="최소 28일"))
+    group = SimpleNamespace(group_id="g", facts=(), batch_evidence=None)
+    request = make_group_batch_request(group=group, candidates=candidates, conditions=conditions, executions=())
+    assert [x["evidence_id"] for x in request.payload["candidates"]] == ["e0", "conflict"]
+    assert [x["condition_id"] for x in request.payload["conditions"]] == ["c0", "different"]
+    assert request.payload["equivalent_candidate_counts"] == {"e0": 300}
+    assert len(candidates) == len(conditions) == 301  # Local source/audit is never discarded.
+
+
+def test_same_candidate_text_with_different_parsed_condition_is_not_deduplicated():
+    from sp_pdf_judger.permit_group_batching import compact_equivalent_candidates
+    payload = {"candidates": [{"evidence_id": "a", "quote": "same"}, {"evidence_id": "b", "quote": "same"}],
+               "conditions": [{"evidence_id":"a", "condition_id":"ca", "value":"21", "children":[]},
+                              {"evidence_id":"b", "condition_id":"cb", "value":"28", "children":[]}],
+               "deterministic_executions": []}
+    assert compact_equivalent_candidates(payload)["candidates"] == payload["candidates"]
+
+
+@pytest.mark.parametrize("difference", ["method_key", "unit", "mandatory", "children", "execution"])
+def test_exact_compaction_keeps_method_scope_graph_and_execution_differences(difference):
+    from sp_pdf_judger.permit_group_batching import compact_equivalent_candidates
+    payload = {"candidates": [{"evidence_id": key, "quote": "same source", "stage_key": "A"}
+                               for key in ("a", "b")],
+               "conditions": [], "deterministic_executions": []}
+    for key in ("a", "b"):
+        payload["conditions"].extend([
+            {"evidence_id": key, "condition_id": key + "0", "children": [key + "1"],
+             "method_key": None, "unit": "day", "mandatory": True},
+            {"evidence_id": key, "condition_id": key + "1", "children": []},
+        ])
+        payload["deterministic_executions"].append({"condition_id": key + "1", "status": "pass"})
+    assert len(compact_equivalent_candidates(payload)["candidates"]) == 1
+    if difference == "execution":
+        payload["deterministic_executions"][1]["status"] = "fail"
+    else:
+        payload["conditions"][2][difference] = {
+            "method_key": "yolk-sac", "unit": "hour", "mandatory": False, "children": [],
+        }[difference]
+    assert len(compact_equivalent_candidates(payload)["candidates"]) == 2
 
 
 def test_batch_prompt_preserves_independent_group_ids_and_protocol_version():

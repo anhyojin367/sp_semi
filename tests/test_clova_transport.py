@@ -61,6 +61,43 @@ def explain(judge):
     return judge.explain(test_name="성상", criteria="맑음", result="맑음", rag_contexts=[])
 
 
+def batch_explain(judge):
+    from sp_pdf_judger.permit_group_batching import PermitGroupBatchRequest
+    return judge.explain_permit_group_batch_once(
+        requests=[PermitGroupBatchRequest("g1", {"group_id": "g1"}, '{"group_id":"g1"}')]
+    )
+
+
+def test_group_batch_recovers_429_and_reuses_success_on_explicit_retry(clock, tmp_path):
+    valid_batch = json.dumps({"items": [{"group_id": "g1", "selected_evidence_id": "e1",
+        "decisions": [], "status": "검수보류", "reason": "관측 근거가 부족합니다."}]})
+    client, calls = client_with(clock, [ProviderError(429, {"Retry-After": "12"}),
+                                      response(valid_batch)])
+    judge = judge_with(client)
+    with transport.clova_request_context(cache_dir=tmp_path):
+        assert batch_explain(judge).items[0].group_id == "g1"
+        assert batch_explain(judge).items[0].group_id == "g1"
+        assert transport.request_metrics() == {"http_attempts": 2, "retries": 1, "cache_hits": 1}
+    assert len(calls) == 2
+    assert calls[1][0] - calls[0][0] == 12
+    assert all("response_format" in kwargs for _, kwargs in calls)
+    assert transport.request_metrics() == {"http_attempts": 0, "retries": 0, "cache_hits": 0}
+
+
+def test_group_batch_persistent_limit_is_bounded_operational_failure(clock):
+    client, calls = client_with(clock, [ProviderError(429) for _ in range(3)])
+    with pytest.raises(transport.ClovaServiceError, match="호출 한도"):
+        batch_explain(judge_with(client))
+    assert len(calls) == 3
+
+
+def test_group_batch_authentication_never_retries(clock):
+    client, calls = client_with(clock, [ProviderError(401)])
+    with pytest.raises(transport.ClovaServiceError) as failed:
+        batch_explain(judge_with(client))
+    assert failed.value.kind == "authentication" and len(calls) == 1
+
+
 def test_429_honors_provider_reset_and_recovers_without_format_fallback(clock):
     client, calls = client_with(clock, [ProviderError(429, {"x-ratelimit-reset-tokens": "23s"}), response()])
     progress = []

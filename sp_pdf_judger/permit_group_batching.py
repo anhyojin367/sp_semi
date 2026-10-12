@@ -33,6 +33,68 @@ class IndexedBatchItem:
     error_code: str | None
 
 
+def compact_equivalent_candidates(payload: dict[str, Any]) -> dict[str, Any]:
+    """Coalesce exact repeated sources, never merely similar requirements.
+
+    Keep full quotes, stage/test/method, parsed condition graph and deterministic
+    results in the identity. Only source positions/opaque IDs may differ. The
+    complete originals stay in the store/prepared group for grounding and audit.
+    """
+    by_evidence: dict[str, list[dict]] = {}
+    by_condition: dict[str, list[dict]] = {}
+    for item in payload["conditions"]:
+        by_evidence.setdefault(item["evidence_id"], []).append(item)
+    for item in payload["deterministic_executions"]:
+        by_condition.setdefault(item["condition_id"], []).append(item)
+    signatures: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    kept = []
+    for candidate in payload["candidates"]:
+        evidence_id = candidate["evidence_id"]
+        conditions = by_evidence.get(evidence_id, [])
+        indices = {item["condition_id"]: i for i, item in enumerate(conditions)}
+        graph = []
+        valid = len(indices) == len(conditions)
+        for condition in conditions:
+            children = condition.get("children", [])
+            if any(child not in indices for child in children):
+                valid = False
+                break
+            graph.append({
+                "condition": {k: v for k, v in condition.items()
+                              if k not in {"condition_id", "evidence_id", "children"}},
+                "children": [indices[child] for child in children],
+                "executions": [{k: v for k, v in execution.items() if k != "condition_id"}
+                               for execution in by_condition.get(condition["condition_id"], [])],
+            })
+        signature = json.dumps({
+            "candidate": {k: v for k, v in candidate.items()
+                          if k not in {"evidence_id", "page_start", "page_end"}},
+            "graph": graph,
+            "invalid_identity": None if valid else evidence_id,
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        canonical = signatures.get(signature)
+        if canonical is not None:
+            counts[canonical] += 1
+        else:
+            signatures[signature] = evidence_id
+            counts[evidence_id] = 1
+            kept.append(candidate)
+    if len(kept) == len(payload["candidates"]):
+        return payload
+    kept_ids = {candidate["evidence_id"] for candidate in kept}
+    conditions = [item for item in payload["conditions"] if item["evidence_id"] in kept_ids]
+    condition_ids = {item["condition_id"] for item in conditions}
+    return {
+        **payload,
+        "candidates": kept,
+        "conditions": conditions,
+        "deterministic_executions": [item for item in payload["deterministic_executions"]
+                                     if item["condition_id"] in condition_ids],
+        "equivalent_candidate_counts": {key: value for key, value in counts.items() if value > 1},
+    }
+
+
 def make_group_batch_request(
     *,
     group,
@@ -47,6 +109,7 @@ def make_group_batch_request(
         conditions=conditions,
         executions=executions,
     )
+    payload = compact_equivalent_candidates(payload)
     return PermitGroupBatchRequest(
         group_id=str(getattr(group, "group_id", "") or ""),
         payload=payload,
@@ -74,6 +137,8 @@ def partition_group_batch_requests(
     batches: list[tuple[PermitGroupBatchRequest, ...]] = []
     current: list[PermitGroupBatchRequest] = []
     for request in requests:
+        if len(build_group_batch_prompt((request,))) > max_prompt_chars:
+            raise ValueError("oversized permit group must be resolved before batching")
         candidate = (*current, request)
         within_count = len(candidate) <= max_groups
         within_prompt = len(build_group_batch_prompt(candidate)) <= max_prompt_chars

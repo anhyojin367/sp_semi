@@ -2,7 +2,19 @@ from threading import Event
 
 import pytest
 
-from sp_review_jobs import ReviewJobs
+from sp_review_jobs import ReviewJob, ReviewJobs
+
+
+def test_transport_updates_keep_stage_count_without_accumulating_old_waits():
+    job = ReviewJob("uploaded real document")
+    stage = "허가서 의미 판정 묶음 2/6"
+    job.progress(stage)
+    job.progress("CLOVA 응답 대기 · 시도 1/3")
+    assert job.snapshot()[0] == stage + " · CLOVA 응답 대기 · 시도 1/3"
+    job.progress("CLOVA 호출 간격 조절 · 10초")
+    assert job.snapshot()[0] == stage + " · CLOVA 호출 간격 조절 · 10초"
+    job.progress("문서 정책 검사")
+    assert job.snapshot()[0] == "문서 정책 검사"
 
 
 def test_reruns_share_one_job_and_progress_without_blocking():

@@ -17,11 +17,16 @@ class ReviewJob:
     future: Future | None = None
     started: float = field(default_factory=monotonic)
     message: str = "판정 대기 중"
+    _stage_message: str = field(default="", repr=False)
     _lock: Lock = field(default_factory=Lock, repr=False)
 
     def progress(self, message: str) -> None:
         with self._lock:
-            self.message = str(message)
+            message = str(message)
+            if message.startswith("CLOVA "):
+                self.message = " · ".join(filter(None, (self._stage_message, message)))
+            else:
+                self._stage_message = self.message = message
 
     def snapshot(self) -> tuple[str, float]:
         with self._lock:

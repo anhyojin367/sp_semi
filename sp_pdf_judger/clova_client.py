@@ -6,10 +6,10 @@ import os
 import hashlib
 import uuid
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Callable, TypeVar
 
 from pydantic import BaseModel
-from .clova_transport import completion_with_backoff, response_cache_dir
+from .clova_transport import completion_with_backoff, response_cache_dir, report_response_cache_hit
 
 try:
     from openai import OpenAI
@@ -69,6 +69,8 @@ def request_structured_response(
     max_completion_tokens: int = 4096,
     use_schema: bool = True,
     max_provider_attempts: int = 5,
+    response_schema_model: type[BaseModel] | None = None,
+    response_validator: Callable[[ResponseModelT], None] | None = None,
 ) -> ResponseModelT:
     if max_provider_attempts < 1:
         raise ValueError("max_provider_attempts must be at least 1")
@@ -79,25 +81,30 @@ def request_structured_response(
         "reasoning_effort": "none",
         "max_completion_tokens": max_completion_tokens,
     }
+    schema_model = response_schema_model or response_model
     if use_schema:
         request["response_format"] = {
             "type": "json_schema",
             "json_schema": {
                 "name": response_model.__name__,
                 "strict": True,
-                "schema": response_model.model_json_schema(),
+                "schema": schema_model.model_json_schema(),
             },
         }
     cache_path = None
     cache_root = os.getenv("CLOVA_RESPONSE_CACHE_DIR") or response_cache_dir()
     if cache_root:
         from .policy_engine import policy_fingerprint
-        signature = json.dumps({"request": request, "schema": response_model.model_json_schema(),
+        signature = json.dumps({"request": request, "schema": schema_model.model_json_schema(),
             "endpoint": str(getattr(client, "base_url", "")), "rules": policy_fingerprint()}, ensure_ascii=False, sort_keys=True)
         cache_path = Path(cache_root) / (hashlib.sha256(signature.encode()).hexdigest() + ".json")
         if cache_path.is_file():
             try:
-                return response_model.model_validate_json(cache_path.read_text(encoding="utf-8"))
+                cached = response_model.model_validate_json(cache_path.read_text(encoding="utf-8"))
+                if response_validator is not None:
+                    response_validator(cached)
+                report_response_cache_hit()
+                return cached
             except (OSError, ValueError):
                 pass
     response = _completion_with_backoff(
@@ -112,6 +119,8 @@ def request_structured_response(
     if not text:
         raise ValueError("CLOVA response content was empty")
     parsed = _parse_model_json(text, response_model)
+    if response_validator is not None:
+        response_validator(parsed)
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = cache_path.with_suffix(f".{uuid.uuid4().hex}.tmp")

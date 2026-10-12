@@ -342,7 +342,13 @@ def test_batch_client_makes_one_provider_attempt_for_six_requests(monkeypatch):
     from sp_pdf_judger.llm import ClovaJudgeClient
 
     calls = []
-    response = GroundedGroupBatchResponse(items=[])
+    requests = _batch_requests()
+    response = GroundedGroupBatchResponse(items=[
+        GroundedGroupBatchWireItem(group_id=request.group_id,
+            selected_evidence_id="evidence-1", decisions=[],
+            status="검수보류", reason="시험 결과 근거가 부족합니다.")
+        for request in requests
+    ])
     monkeypatch.setattr(
         "sp_pdf_judger.llm.request_structured_response",
         lambda **kwargs: calls.append(kwargs) or response,
@@ -357,8 +363,6 @@ def test_batch_client_makes_one_provider_attempt_for_six_requests(monkeypatch):
         last_error="",
         permit_audit=[],
     )
-    requests = _batch_requests()
-
     result = ClovaJudgeClient.explain_permit_group_batch_once(
         client,
         requests=requests,
@@ -368,7 +372,7 @@ def test_batch_client_makes_one_provider_attempt_for_six_requests(monkeypatch):
     assert len(calls) == client.call_count == client.success_count == 1
     assert calls[0]["response_model"] is GroundedGroupBatchResponse
     assert calls[0]["use_schema"] is True
-    assert calls[0]["max_provider_attempts"] == 1
+    assert calls[0]["max_provider_attempts"] == 3
     assert [entry["group_id"] for entry in client.permit_audit] == [
         request.group_id for request in requests
     ]
@@ -379,10 +383,12 @@ def test_batch_client_makes_one_provider_attempt_for_six_requests(monkeypatch):
     )
 
 
-def test_batch_client_generic_parse_failure_returns_none_without_retry(monkeypatch):
+def test_batch_client_generic_parse_failure_stops_without_retry(monkeypatch):
     from types import SimpleNamespace
+    import pytest
 
     from sp_pdf_judger.llm import ClovaJudgeClient
+    from sp_pdf_judger.clova_transport import ClovaServiceError
 
     calls = []
     secret = "raw-provider-body-must-not-be-audited"
@@ -404,12 +410,10 @@ def test_batch_client_generic_parse_failure_returns_none_without_retry(monkeypat
     )
     requests = _batch_requests(2)
 
-    result = ClovaJudgeClient.explain_permit_group_batch_once(
-        client,
-        requests=requests,
-    )
-
-    assert result is None
+    with pytest.raises(ClovaServiceError) as failed:
+        ClovaJudgeClient.explain_permit_group_batch_once(client, requests=requests)
+    assert failed.value.kind == "response"
+    assert secret not in str(failed.value)
     assert len(calls) == client.call_count == 1
     assert client.success_count == 0
     assert "RuntimeError" in client.last_error

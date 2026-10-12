@@ -28,6 +28,27 @@ from sp_pdf_judger.permit_llm_protocol import (
 from sp_pdf_judger.permit_models import PermitChunk, PermitCondition
 
 
+@pytest.mark.parametrize("source,returned,accepted", [
+    ("생존율은 80% 이상이어\n야 한다.", "생존율은 80% 이상이어야 한다.", True),
+    ("삼투압은 6.00 \nmOsm/kg이다.", "삼투압은 6.00 mOsm/kg이다.", True),
+    ("삼투압은 6.00 \nmOsm/kg이다.", "삼투압은 6.00 nmOsm/kg이다.", False),
+    ("삼투압은 6.00 \nmOsm/kg이다.", "삼투압은 6.0 mOsm/kg이다.", False),
+    ("기록 1 \n0", "기록 10", False),
+    ("결과 no \npositive", "결과 nopositive", False),
+])
+def test_grounding_allows_pdf_wrapping_only_without_changing_numeric_or_word_tokens(source, returned, accepted):
+    condition = _condition(quote=source)
+    fact = _fact()
+    response = GroundedGroupResponse(selected_evidence_id="evidence-1",
+        decisions=[GroundedConditionDecision(condition_id="condition-1", status="pass",
+            fact_ids=["fact-1"], quote=returned)], status=PASS_LABEL, reason="조건 충족")
+    verdict = validate_group_response(response, _group(facts=(fact,)), (_chunk(),),
+        (condition,), execute_permit_conditions((condition,), (fact,)))
+    assert verdict.status == (PASS_LABEL if accepted else HOLD_LABEL)
+    if not accepted:
+        assert "quote_invalid" in verdict.reason
+
+
 def _condition(
     condition_id: str = "condition-1",
     *,
