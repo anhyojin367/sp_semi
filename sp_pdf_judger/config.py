@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 
 try:
     import tomllib
@@ -32,7 +33,7 @@ def _load_streamlit_secret_section(section: str) -> dict[str, object]:
     return value if isinstance(value, dict) else {}
 
 
-_CLOVA_SECRETS = _load_streamlit_secret_section("clova")
+_ELICE_SECRETS = _load_streamlit_secret_section("elice")
 
 
 def _positive_int(value: object, default: int) -> int:
@@ -43,24 +44,23 @@ def _positive_int(value: object, default: int) -> int:
     return parsed if parsed > 0 else default
 
 
-DEFAULT_CLOVA_MODEL = os.getenv("CLOVA_MODEL", str(_CLOVA_SECRETS.get("model", "HCX-007")))
-CLOVA_API_KEY = os.getenv("CLOVA_API_KEY", str(_CLOVA_SECRETS.get("api_key", "")))
-CLOVA_BASE_URL = os.getenv(
-    "CLOVA_BASE_URL",
-    str(_CLOVA_SECRETS.get("base_url", "https://clovastudio.stream.ntruss.com/v1/openai")),
-)
-USE_ELICE = bool(os.getenv("ELICE_BASE_URL", "").strip())
-if USE_ELICE:
-    CLOVA_API_KEY = os.getenv("ELICE_API_KEY", "").strip()
-    CLOVA_BASE_URL = os.environ["ELICE_BASE_URL"].strip()
-    DEFAULT_CLOVA_MODEL = "openai/gpt-6.2-astra"
+# Compatibility names used throughout the judgement engine.
+USE_ELICE = True
+MODEL_SERVICE_NAME = "엘리스"
+DEFAULT_CLOVA_MODEL = "openai/gpt-6.2-astra"
+CLOVA_API_KEY = os.getenv("ELICE_API_KEY", str(_ELICE_SECRETS.get("api_key", ""))).strip()
+CLOVA_BASE_URL = os.getenv("ELICE_BASE_URL", str(_ELICE_SECRETS.get("base_url", ""))).strip()
+CLOVA_MAX_COMPLETION_TOKENS = _positive_int(os.getenv("ELICE_MAX_COMPLETION_TOKENS"), 2000)
 
-MODEL_SERVICE_NAME = "엘리스" if USE_ELICE else "CLOVA"
 
-CLOVA_MAX_COMPLETION_TOKENS = _positive_int(
-    os.getenv("CLOVA_MAX_COMPLETION_TOKENS", str(_CLOVA_SECRETS.get("max_completion_tokens", 4096))),
-    4096,
-)
+def elice_configuration_error(key, endpoint):
+    if not key or not endpoint:
+        return "엘리스 연결 설정이 필요합니다. 앱 관리자가 Secrets에서 ELICE_API_KEY와 ELICE_BASE_URL을 확인해 주세요."
+    parsed = urlparse(endpoint)
+    if parsed.scheme != "https" or parsed.hostname != "mlapi.run" or parsed.username or parsed.password:
+        return "엘리스 API 주소를 확인해 주세요. mlapi.run에서 발급된 HTTPS 주소가 필요합니다."
+    return ""
+
 
 OCR_LANG = "kor+eng"
 OCR_TEXT_THRESHOLD = 80

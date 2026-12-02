@@ -1325,6 +1325,11 @@ def get_judgement_job(
     product_mapping_id="", _prepared=None
 ):
     """Start once per full input identity, without blocking the Streamlit script."""
+    from sp_pdf_judger.config import elice_configuration_error
+    execution_settings = resolve_clova_execution_settings()
+    error = elice_configuration_error(execution_settings[0], execution_settings[2])
+    if error:
+        raise RuntimeError(error)
     if _prepared is None:
         details = resolve_domain_detail_profile(company, product)
         permits = resolve_permits(
@@ -1333,7 +1338,6 @@ def get_judgement_job(
             product,
             product_mapping_id=product_mapping_id,
         )
-        execution_settings = resolve_clova_execution_settings()
         execution_fingerprint = llm_execution_fingerprint(execution_settings)
         key = _artifact_key(Path(pdf_path), list(permits.paths), original_csv_dir,
                             company, product, details.fingerprint, permits.fingerprint,
@@ -1463,7 +1467,7 @@ def ensure_judgement_artifacts(
             on_wait=lambda: progress("다른 프로세스의 동일 문서 판정 완료 대기")) as waited:
         if llm_execution_fingerprint() != execution_fingerprint:
             raise JudgementCacheError(
-                "검수 대기 중 CLOVA 실행 설정이 변경되어 이전 설정의 결과를 적용하지 않았습니다. "
+                "검수 대기 중 엘리스 실행 설정이 변경되어 이전 설정의 결과를 적용하지 않았습니다. "
                 "문서 목록에서 '검수 진행'을 눌러 다시 확인하세요."
             )
         if key != _artifact_key(pdf_path, resolved_permit_paths, original_csv_dir,
@@ -1614,7 +1618,7 @@ def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
             # reviews. _remember_judgement_artifacts keeps their failed status.
             if llm_execution_fingerprint() != attempt_llm_fingerprint:
                 raise JudgementCacheError(
-                    "검수 중 CLOVA 실행 설정이 변경되어 저장 결과를 적용하지 않았습니다. "
+                    "검수 중 엘리스 실행 설정이 변경되어 저장 결과를 적용하지 않았습니다. "
                     "문서 목록에서 '검수 진행'을 눌러 다시 확인하세요."
                 )
             artifacts["root_dir"] = root_dir
@@ -1649,7 +1653,7 @@ def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
                 _attach_rule_regression_log(artifacts)
             if llm_execution_fingerprint() != attempt_llm_fingerprint:
                 raise JudgementCacheError(
-                    "검수 중 CLOVA 실행 설정이 변경되어 저장 결과를 적용하지 않았습니다. "
+                    "검수 중 엘리스 실행 설정이 변경되어 저장 결과를 적용하지 않았습니다. "
                     "문서 목록에서 '검수 진행'을 눌러 다시 확인하세요."
                 )
             _remember_judgement_artifacts(artifacts)
@@ -1705,7 +1709,7 @@ def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
 
         if llm_execution_fingerprint() != attempt_llm_fingerprint:
             raise JudgementCacheError(
-                "검수 중 CLOVA 실행 설정이 변경되어 완료 결과를 저장하지 않았습니다. "
+                "검수 중 엘리스 실행 설정이 변경되어 완료 결과를 저장하지 않았습니다. "
                 "문서 목록에서 '검수 진행'을 눌러 다시 확인하세요."
             )
 
@@ -1777,7 +1781,7 @@ def _ensure_disk_artifacts(*, key, root_dir, pdf_path, resolved_permit_paths,
 
     if llm_execution_fingerprint() != attempt_llm_fingerprint:
         raise JudgementCacheError(
-            "검수 중 CLOVA 실행 설정이 변경되어 완료 결과를 저장하지 않았습니다. "
+            "검수 중 엘리스 실행 설정이 변경되어 완료 결과를 저장하지 않았습니다. "
             "문서 목록에서 '검수 진행'을 눌러 다시 확인하세요."
         )
     _attach_rule_regression_log(artifacts)
@@ -2436,6 +2440,13 @@ def render_final_judgement_page(
         unsafe_allow_html=True,
     )
 
+    from sp_pdf_judger.config import elice_configuration_error
+    key, _, endpoint = resolve_clova_execution_settings()
+    settings_error = elice_configuration_error(key, endpoint)
+    if settings_error:
+        progress_slot.empty()
+        st.error(settings_error)
+        return
     try:
         artifacts = ensure_judgement_artifacts(
             pdf_path=pdf_path,

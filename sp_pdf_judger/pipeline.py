@@ -1002,7 +1002,7 @@ def _judge_deterministic_first_tests(
         f"허가서 비교 계획 · 시험행 {len(test_positions)}개 → 묶음 {len(groups)}개 · "
         f"코드 판정 {path_counts['deterministic']}개 · "
         f"대조 확인 필요 {path_counts['hold_without_llm']}개 · "
-        f"CLOVA 예정 {len(batches)}요청 ({len(queued_groups)}묶음)"
+        f"엘리스 예정 {len(batches)}요청 ({len(queued_groups)}묶음)"
     )
     client = pipeline.llm_client
     batch_method = getattr(client, "explain_permit_group_batch_once", None)

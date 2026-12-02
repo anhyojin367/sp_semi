@@ -241,7 +241,7 @@ def test_auth_identity_has_independent_pacing(clock):
 def test_sdk_disables_nested_retries(monkeypatch):
     options = {}
     monkeypatch.setattr(clova_client, "OpenAI", lambda **kw: options.update(kw) or object())
-    clova_client.create_clova_client("fake", "https://example.invalid")
+    clova_client.create_clova_client("fake", "https://mlapi.run/example/v1")
     assert options["max_retries"] == 0 and options["timeout"] == 60
 
 

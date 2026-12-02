@@ -181,7 +181,7 @@ def _gate_for(client, model):
     key = hashlib.sha256(identity.encode()).hexdigest()
     with _GATE_LOCK:
         return _GATES.setdefault(key, {"lock": threading.Lock(), "next": 0.0,
-                                      "interval": 2.0, "cooldown": 0.0})
+                                      "interval": 0.0, "cooldown": 0.0})
 
 
 def completion_with_backoff(client, request, *, max_attempts: int | None = None):
@@ -226,7 +226,7 @@ def completion_with_backoff(client, request, *, max_attempts: int | None = None)
                 # Keep slower pacing through the quota window instead of
                 # resetting to 2s immediately after one successful retry.
                 if time.monotonic() > gate["cooldown"]:
-                    gate["interval"] = max(2.0, gate["interval"] * .9)
+                    gate["interval"] = gate["interval"] * .9
                 return response
             except Exception as exc:
                 if allows_schema_fallback(exc):

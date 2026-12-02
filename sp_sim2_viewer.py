@@ -179,17 +179,23 @@ const C_LINE='#94a3b8',C_NODE_STROKE='#2563eb',C_TEXT='#102033',C_MUTED='#475569
 
 // ════════ 캔버스 / 영역 ════════
 // viewBox 의 가로세로 비율을 실제 컨테이너 비율에 맞춰, 좌우 여백 없이 박스를 꽉 채운다.
-const VH=820, SPLIT=0.63;
+const layers=DATA.layers.filter(l=>Array.isArray(l)&&l.length);
+const cols=layers.length;
+const maxLanes=Math.max(1,...layers.map(l=>l.length));
+const denseGraph=maxLanes>=4;
+const GRAPH_PAD=96;
 const stageEl=document.getElementById('stage');
-let _cw=stageEl.clientWidth||(window.innerWidth-16);
-let _ch=stageEl.clientHeight||(window.innerHeight-64);
-let VW=Math.round(VH*(_cw/Math.max(1,_ch)));
-VW=Math.max(1650,Math.min(VW,2600));     // 하단 검증/판정 그룹을 넓게 펼쳐 보이도록 방어
-const A_Y0=48, A_Y1=VH*SPLIT-14;
-const B_Y0=VH*SPLIT+16, B_Y1=VH-18;
+const graphHeight=Math.max(517, 190+(maxLanes-1)*(denseGraph?88:145));
+const VH=graphHeight+303;
+const VW=Math.max(1650, GRAPH_PAD*2+cols*(denseGraph?212:166));
+const A_Y0=48, A_Y1=graphHeight-14;
+const B_Y0=graphHeight+16, B_Y1=VH-18;
+stageEl.style.overflowX='auto';
 const svg=document.getElementById('main-svg');
 svg.setAttribute('viewBox',`0 0 ${VW} ${VH}`);
-const divY=VH*SPLIT;
+svg.style.minWidth=Math.round(VW*.66)+'px';
+svg.style.minHeight=Math.round(VH*.66)+'px';
+const divY=graphHeight;
 const dv=document.getElementById('divider');
 dv.setAttribute('x1',20);dv.setAttribute('x2',VW-20);dv.setAttribute('y1',divY);dv.setAttribute('y2',divY);
 
@@ -219,17 +225,11 @@ const edgeL=document.getElementById('edge-layer'),flowL=document.getElementById(
 // ════════ A : flowchart 레이아웃 (반시계 90° → 좌→우) ════════
 const nodesById={};
 DATA.nodes.forEach(n=>{nodesById[n.id]=n});
-const layers=DATA.layers.filter(l=>l.length);
-const cols=layers.length;
-const maxLanes=Math.max(1,...layers.map(l=>l.length));
-const GRAPH_PAD=96;
-const denseGraph=maxLanes>=4;
 const maxBoxForCols=cols>1?((VW-GRAPH_PAD*2)/cols-22):282;
 const BW=Math.max(denseGraph?176:104,Math.min(denseGraph?276:282,maxBoxForCols)),BH=denseGraph?48:82;
 const AX0=GRAPH_PAD+BW/2,AX1=VW-GRAPH_PAD-BW/2;
 const colX=i=>cols>1?AX0+i*(AX1-AX0)/(cols-1):(AX0+AX1)/2;
-const laneGap=denseGraph?Math.max(BH+25,(A_Y1-A_Y0-92)/Math.max(1,maxLanes-1)):Math.min(178,(A_Y1-A_Y0-112)/maxLanes);
-const laneSpan=denseGraph?Math.min(66,laneGap):laneGap;
+const laneSpan=denseGraph?88:145;
 const aMid=(A_Y0+A_Y1)/2-4;
 layers.forEach((layer,li)=>{
   const k=layer.length;

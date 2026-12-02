@@ -48,25 +48,11 @@ def resolve_clova_execution_settings(
     model: Optional[str] = None,
 ) -> ClovaExecutionSettings:
     """Resolve the live CLOVA settings without exposing them to cache metadata."""
-    # Streamlit may stay running while .env changes, so every new judgement
-    # resolves the files again with the same precedence as the client.
-    load_dotenv(Path(BASE_DIR) / ".env", override=True)
-    load_dotenv(override=True)
-
-    env_key = os.getenv("CLOVA_API_KEY") or CLOVA_API_KEY
-    env_model = os.getenv("CLOVA_MODEL") or DEFAULT_CLOVA_MODEL
-    env_base_url = os.getenv("CLOVA_BASE_URL") or CLOVA_BASE_URL
-
-    if USE_ELICE:
-        env_key = os.getenv("ELICE_API_KEY", "").strip()
-        env_model = DEFAULT_CLOVA_MODEL
-        env_base_url = CLOVA_BASE_URL
-
-    resolved_key = (api_key or env_key or "").strip()
+    resolved_key = (api_key or os.getenv("ELICE_API_KEY") or CLOVA_API_KEY).strip()
     if resolved_key in _PLACEHOLDER_CLOVA_API_KEYS:
         resolved_key = ""
-    resolved_model = (model or env_model or "HCX-007").strip()
-    resolved_base_url = (env_base_url or "").strip()
+    resolved_model = DEFAULT_CLOVA_MODEL
+    resolved_base_url = (os.getenv("ELICE_BASE_URL") or CLOVA_BASE_URL).strip()
     return resolved_key, resolved_model, resolved_base_url
 
 
@@ -145,7 +131,7 @@ class ClovaJudgeClient:
                 self.client = create_clova_client(self.api_key, self.base_url)
                 self.enabled = self.client is not None
             except Exception as exc:
-                self.last_error = f"CLOVA client init failed: {exc}"
+                self.last_error = f"엘리스 연결 준비 실패: {exc}"
 
     def set_domain_detail_context(self, context: str | None) -> None:
         self.domain_detail_context = clean_text(context)

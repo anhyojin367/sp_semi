@@ -27,6 +27,10 @@ def _completion_with_backoff(client, request, *, max_attempts: int | None = None
 def create_clova_client(api_key: str, base_url: str) -> Any | None:
     if not api_key or OpenAI is None:
         return None
+    from .config import elice_configuration_error
+    error = elice_configuration_error(api_key, base_url)
+    if error:
+        raise ValueError(error)
     return OpenAI(api_key=api_key, base_url=base_url, max_retries=0, timeout=60.0)
 
 
