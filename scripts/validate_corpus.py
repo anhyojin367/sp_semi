@@ -38,6 +38,14 @@ EXPECTED_TEST_FAILURES = {
             ("Component A 본배양액", "결핵균부정시험")],
 }
 
+# These edits also violate independent rules. Keep them visible alongside the
+# authored target, and still reject any other unanticipated flag.
+RELATED_RULES = {
+    "D04": {"R17", "R18", "R27", "R30"},  # changed quantity and manufacturing date
+    "D07": {"R12", "R24", "R27", "R30"},  # changed date and mass balance
+    "D08": {"R24", "R25"},               # new date conflicts with testing and storage
+}
+
 # D15/D16 change notation, not the observation. They are positive controls.
 EXPECTED_TEST_PASSES = {
     "D06": [("Component B", "엔도톡신시험", "760 IU/mg of protein")],
@@ -73,6 +81,8 @@ def assess_result(key, result, live):
         if not any(compact(stage) in compact(e.section_title) and compact(test) == compact(e.test_name)
                    and compact(value) == compact(e.result) and e.final_status == PASS_LABEL for e in result.evaluations)]
     audit = {"mode": "live" if live else "offline", "expected_rules": EXPECTED[key],
+        "related_rules": sorted(found & RELATED_RULES.get(key, set())),
+        "unexpected_rules": sorted(found - set(EXPECTED[key]) - RELATED_RULES.get(key, set())),
         "missing_rules": sorted(set(EXPECTED[key]) - found), "missing_test_failures": missing_tests,
         "missing_test_passes": missing_passes,
         "normal_false_positives": [e.test_name for e in result.evaluations if e.final_status == FAIL_LABEL] if key in {"D00", "D15", "D16"} else [],
@@ -93,7 +103,7 @@ def assess_result(key, result, live):
     audit["live_contract_complete"] = bool(live and result.metadata.get("llm_success_count")
         and not result.metadata.get("llm_last_error") and not audit["unexpected_holds"]
         and not audit["missing_dependency_links"] and not audit["missing_rules"] and not missing_tests
-        and not missing_passes and not audit["normal_false_positives"])
+        and not missing_passes and not audit["normal_false_positives"] and not audit["unexpected_rules"])
     return audit
 
 
@@ -101,14 +111,18 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", action="store_true", help="Use paid CLOVA API including authoritative permit review")
+    parser.add_argument("--reuse-responses", action="store_true", help="Reuse matching validated Elice replies within this run's output directory")
     parser.add_argument("--cases", nargs="+", choices=list(EXPECTED), default=list(EXPECTED))
     parser.add_argument("--output-dir", type=Path, help="Separate validation output; leaves earlier runs intact")
     args = parser.parse_args()
     engine_version = engine_fingerprint()
     output = args.output_dir or ROOT / ".local_validation" / ("live" if args.live else "integrated_offline")
     output.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("SP_PERMIT_INDEX_DIR", str((output / "permit_index").resolve()))
     if args.live:
-        os.environ["SP_FRESH_VALIDATION"] = "1"
+        os.environ["SP_FRESH_VALIDATION"] = "0" if args.reuse_responses else "1"
+        if args.reuse_responses:
+            os.environ.setdefault("CLOVA_RESPONSE_CACHE_DIR", str((output / "responses").resolve()))
     permits = sorted((ROOT / "더미데이터").glob("*허가문서*.pdf"))
     if not permits:
         raise SystemExit("Private permit fixture is missing")
@@ -155,7 +169,7 @@ def main():
                   "llm_calls=", result.metadata["llm_call_count"], flush=True)
             for item in audit["unexpected_holds"]:
                 print(f"{key} 예상 밖 보류 · {item['section']} / {item['test']} · {item['reason']}", flush=True)
-            if audit["engine_changed_during_run"] or audit["missing_rules"] or audit["missing_test_failures"] or audit["missing_test_passes"] or audit["normal_false_positives"] or audit["missing_dependency_links"] or (args.live and not audit["live_contract_complete"]):
+            if audit["engine_changed_during_run"] or audit["missing_rules"] or audit["unexpected_rules"] or audit["unexpected_holds"] or audit["missing_test_failures"] or audit["missing_test_passes"] or audit["normal_false_positives"] or audit["missing_dependency_links"] or (args.live and not audit["live_contract_complete"]):
                 failures.append(key)
     return bool(failures)
 

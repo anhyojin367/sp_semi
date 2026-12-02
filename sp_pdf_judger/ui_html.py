@@ -598,7 +598,7 @@ def _normalize_display_value(value: str | None) -> str:
         return f"{base} x 10{exp}"
 
     value = re.sub(
-        r"(?P<base>\d+(?:\.\d+)?)\s*[xX]\s*10\s*(?:\^\s*)?(?P<exp>[+\-]?\d+)",
+        r"(?P<base>\d+(?:\.\d+)?)\s*[xX]\s*10(?:\s*\^\s*|\s+)(?P<exp>[+\-]?\d+)(?![\d.])",
         repl,
         value,
     )
@@ -612,7 +612,9 @@ def _format_criteria_display(value: str | None) -> str | None:
     if not text:
         return None
 
-    compact = re.sub(r"\s+", " ", text).strip()
+    # Keep each criterion on its source line so independent conditions and
+    # table rows remain distinguishable in the pre-wrapped display.
+    compact = "\n".join(re.sub(r"[^\S\n]+", " ", line).strip() for line in text.splitlines())
     compact = compact.replace("（", "(").replace("）", ")")
     compact = re.sub(r"기준\s*\(([^)]+)\)\s*(이상|이하|미만|초과)", r"\1 \2", compact)
     compact = re.sub(r"^(이상|이하|미만|초과)\s+(.+)$", r"\2 \1", compact)
@@ -667,12 +669,12 @@ def _kv_line(label: str, value: str | None, status: str | None = None) -> str:
         return ""
 
     status_html = _status_light(status) if status else ""
-    grid_cols = "150px 1fr 44px" if status_html else "150px 1fr"
+    grid_cols = "min(26%,150px) minmax(0,1fr)" + (" 44px" if status_html else "")
 
     return f"""
     <div style="display:grid;grid-template-columns:{grid_cols};column-gap:18px;align-items:end;margin-top:14px;font-size:18px;">
       <div style="font-weight:900;color:#111827;line-height:1.2;font-size:18px;">{html_escape(label)}</div>
-      <div style="color:#111827;white-space:pre-wrap;line-height:1.7;padding:0 1px 9px 1px;border-bottom:1px solid #9ca3af;font-size:18px;">{html_escape(display_value)}</div>
+      <div style="color:#111827;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7;padding:0 1px 9px 1px;border-bottom:1px solid #9ca3af;font-size:18px;">{html_escape(display_value)}</div>
       {f'<div style="display:flex;align-items:center;justify-content:center;padding-bottom:9px;">{status_html}</div>' if status_html else ''}
     </div>
     """

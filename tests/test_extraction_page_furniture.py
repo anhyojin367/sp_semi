@@ -167,7 +167,7 @@ def test_real_d02_dna_has_no_header_but_source_and_page_error_survive(tmp_path):
     assert dna.criteria == "15 ng/mg of protein 미만"
     assert dna.test_period == "2025.04.23"
     cell_test = next(row for row in records if row.section_title == "Component A 본배양액에 대한 시험"
-                     and row.test_name == "외래성인자부정시험(invitro)")
+                     and row.test_name == "외래성인자부정시험(in vitro)")
     assert [row["세포"] for row in cell_test.result_table["rows"]] == ["MRC-5", "Vero", "CHO-K1"]
     assert all(row["시험결과"] == "음성, 음성" for row in cell_test.result_table["rows"])
     assert "Ver." not in cell_test.result and "/31" not in cell_test.result

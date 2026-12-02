@@ -4804,6 +4804,23 @@ class Pipeline:
         sections = SectionBuilder().run(items)
         blocks = BlockBuilder().run(items, sections)
         records = RecordExtractor().run(blocks)
+        # Word geometry can swallow a space inside a title. Use a native PDF
+        # line only when the page and every non-whitespace character agree.
+        import fitz
+        with fitz.open(pdf_path) as source_pdf:
+            titles_by_page = {}
+            for record in records:
+                if not record.test_name or not 1 <= record.page_start <= len(source_pdf):
+                    continue
+                if record.page_start not in titles_by_page:
+                    variants = {}
+                    for line in source_pdf[record.page_start - 1].get_text().splitlines():
+                        spelling = line.strip()
+                        variants.setdefault("".join(spelling.split()), set()).add(spelling)
+                    titles_by_page[record.page_start] = variants
+                matches = titles_by_page[record.page_start].get("".join(record.test_name.split()), ())
+                if len(matches) == 1:
+                    record.test_name = next(iter(matches))
         self._save_json([asdict(x) for x in pages], out_dir / "01_raw_pages.json")
         self._save_json([asdict(x) for x in items], out_dir / "02_normalized_items.json")
         self._save_json([asdict(x) for x in sections], out_dir / "03_sections.json")
