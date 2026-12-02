@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+from sp_pdf_judger.config import MODEL_SERVICE_NAME
 import os
 import base64
 import csv
@@ -740,7 +741,7 @@ def _render_inline_simulation(product: str, pdf_path: Path | None = None) -> flo
             return 0.0
 
     if artifacts and bridge.get("has_runtime_llm_failure", lambda _: False)(artifacts):
-        st.error("CLOVA 호출에 실패하여 검수가 완료되지 않았습니다. 연결 및 API 설정을 확인한 뒤 목록에서 '검수 진행'을 눌러 재시도하세요. 실패 기록은 보존됩니다.")
+        st.error(f"{MODEL_SERVICE_NAME} 호출에 실패하여 검수가 완료되지 않았습니다. 연결 및 API 설정을 확인한 뒤 목록에서 '검수 진행'을 눌러 재시도하세요. 실패 기록은 보존됩니다.")
         return 0.0
 
     if not artifacts or not artifacts.get("summary_after_path") or not Path(artifacts["summary_after_path"]).is_file():
@@ -2635,6 +2636,29 @@ def _render_pdf_viewer_page() -> None:
     )
 
     requested_page = _safe_int(st.query_params.get("page", "0"))
+    if st.checkbox("표 복원 · 하이라이트 확인", key="show_source_layout"):
+        import pdfplumber
+        from sp_pdf_judger.source_layout import table_html, table_layout, yellow_marks
+
+        with pdfplumber.open(pdf_path) as pdf:
+            number = st.number_input("확인할 쪽", min_value=1, max_value=len(pdf.pages),
+                                     value=min(max(requested_page, 1), len(pdf.pages)))
+            source_page = pdf.pages[number - 1]
+            tables = source_page.find_tables()
+            marks = yellow_marks(source_page)
+            st.caption(f"{number}쪽 · 검출한 표 {len(tables)}개 · 노란색 영역 {len(marks)}개")
+            if tables:
+                original = st.selectbox("원본 모양으로 확인할 표", range(1, len(tables) + 1),
+                                        index=None, placeholder="표 선택")
+                if original is not None:
+                    region = source_page.crop(tables[original - 1].bbox)
+                    st.image(region.to_image(resolution=150).original, caption=f"{number}쪽 표 {original} 원본")
+            for index, table in enumerate(tables, 1):
+                with st.expander(f"표 {index}"):
+                    st.html(table_html(table_layout(table, table.extract())))
+            for index, mark in enumerate(marks, 1):
+                st.text(f"표시 {index}  " + (mark["text"] or "(텍스트 없음)"))
+
     if requested_page > 0:
         try:
             import fitz

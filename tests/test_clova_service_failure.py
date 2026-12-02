@@ -3,6 +3,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from sp_pdf_judger.config import MODEL_SERVICE_NAME
 from streamlit.testing.v1 import AppTest
 
 import sp_judgement_bridge as bridge
@@ -15,7 +16,7 @@ from test_sky_covione_authoritative_permit import _engine, _record, FakePermitLL
 
 
 def test_authoritative_judge_never_swallows_provider_failure():
-    with pytest.raises(ClovaServiceError, match="CLOVA"):
+    with pytest.raises(ClovaServiceError, match=MODEL_SERVICE_NAME):
         _engine(FakePermitLLM(error=ClovaServiceError("timeout"))).judge_record(_record())
 
 

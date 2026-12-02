@@ -32,6 +32,7 @@ def test_missing_duplicate_and_hidden_conditions_cannot_pass():
 def test_missing_observation_remains_hold():
     result = grounded_verdict(response([(1,"acceptance","PASS"),(2,"acceptance","HOLD")]), [CANDIDATE])
     assert result["status"] == "검수보류"
+    assert result["reason"] == "조건 2: 근거 확인"
 
 
 def test_genuinely_method_only_permit_does_not_invent_a_result_threshold():

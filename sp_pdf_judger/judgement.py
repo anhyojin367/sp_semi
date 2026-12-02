@@ -1691,6 +1691,10 @@ def _judge_semantic_qualitative_text(
     if compound_status[0] is not None:
         return compound_status
 
+    from .summary_reporting import matches_liquid_appearance_option
+    if matches_liquid_appearance_option(c, r):
+        return PASS_LABEL, f"시험결과 ‘{r}’가 시험기준 ‘{c}’의 선택지에 명시되어 있습니다.", "appearance_option", c, r
+
     # 일치/동일/부합 조건: 염기서열 분석처럼 결과가 "일치함"으로 요약되는 정성 시험.
     match_criteria_markers = [
         "일치해야",
@@ -3211,6 +3215,13 @@ class JudgeEngine:
         decision_basis.update(source="permit", criteria="\n".join(acceptance_basis or [basis]),
                               reason="시험 판정과 동일한 원문 연결 검증을 통과한 허가 적합 조건",
                               evidence=getattr(response, "_permit_evidence", []))
+        from .summary_reporting import compare_summary_observations
+        summary_check = compare_summary_observations(record, matched_test, basis)
+        if summary_check is not None:
+            status, reason = summary_check
+            decision_basis.update(source="sp", criteria=record.criteria, reason=reason,
+                                  permit_review_status=response_status, permit_review_reason=response.reason)
+            return status, reason, "sp_summary_observations", record.criteria, trusted_result, "sp_summary_observations"
         numeric_veto = permit_numeric_veto(basis, trusted_result, acceptance_basis=acceptance_basis)
         if numeric_veto is not None and response_status != FAIL_LABEL:
             guard_reason = numeric_veto.reason

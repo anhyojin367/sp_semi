@@ -77,3 +77,24 @@ def test_one_attempt_option_does_not_retry_provider_429(monkeypatch) -> None:
 
     assert completions.calls == 1
     assert failed.value.kind == "rate_limit"
+
+
+def test_elice_chat_uses_local_schema_validation(monkeypatch):
+    from pydantic import ValidationError
+    import pytest
+    monkeypatch.setenv("SP_FRESH_VALIDATION", "1")
+    completions = FakeCompletions()
+    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    args = dict(client=client, model="openai/gpt-6.2-astra", prompt="check", response_model=DemoResponse)
+    assert request_structured_response(**args).status == "pass"
+    req = completions.request
+    assert req["max_completion_tokens"] == 2000
+    request_structured_response(**args, max_completion_tokens=256)
+    assert completions.request["max_completion_tokens"] == 256
+    assert req["reasoning_effort"] == "low"
+    assert "response_format" not in req and "temperature" not in req
+    assert len(req["messages"]) == 1 and req["messages"][0]["role"] == "user" and "required" in req["messages"][0]["content"]
+    class NeedsCount(BaseModel):
+        count: int
+    with pytest.raises(ValidationError):
+        request_structured_response(**{**args, "response_model": NeedsCount})

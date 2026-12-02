@@ -49,6 +49,14 @@ CLOVA_BASE_URL = os.getenv(
     "CLOVA_BASE_URL",
     str(_CLOVA_SECRETS.get("base_url", "https://clovastudio.stream.ntruss.com/v1/openai")),
 )
+USE_ELICE = bool(os.getenv("ELICE_BASE_URL", "").strip())
+if USE_ELICE:
+    CLOVA_API_KEY = os.getenv("ELICE_API_KEY", "").strip()
+    CLOVA_BASE_URL = os.environ["ELICE_BASE_URL"].strip()
+    DEFAULT_CLOVA_MODEL = "openai/gpt-6.2-astra"
+
+MODEL_SERVICE_NAME = "엘리스" if USE_ELICE else "CLOVA"
+
 CLOVA_MAX_COMPLETION_TOKENS = _positive_int(
     os.getenv("CLOVA_MAX_COMPLETION_TOKENS", str(_CLOVA_SECRETS.get("max_completion_tokens", 4096))),
     4096,

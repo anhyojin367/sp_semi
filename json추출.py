@@ -61,6 +61,7 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 
 import pdfplumber
+from sp_pdf_judger.source_layout import yellow_marks, table_layout
 from sp_pdf_judger.extraction_runtime import (
     extraction_backend, runtime_manifest, file_sha256, sp_ocr_mode, validate_extraction_report,
 )
@@ -369,6 +370,8 @@ class RawPage:
     tables: List[List[List[str]]]
     ordered_elements: List[OrderedElement] = field(default_factory=list)
     native_text: str = ""
+    highlights: list = field(default_factory=list)
+    source_tables: list = field(default_factory=list)
 
 
 @dataclass
@@ -1304,8 +1307,10 @@ class BasePDFReader:
                     "ocr_recovered": False,
                 })
 
+                layouts = []
                 for tbl in page.find_tables():
                     raw = tbl.extract() or []
+                    layouts.append(table_layout(tbl, raw))
                     norm_table = []
                     for row in raw:
                         if row is None:
@@ -1361,7 +1366,8 @@ class BasePDFReader:
                 ordered_elements.sort(key=lambda e: (e.top, 0 if e.kind == "text" else 1))
                 page_text = "\n".join(e.text for e in ordered_elements if e.kind == "text")
                 page_tables = [tbl for _bbox, tbl in tables_with_bbox]
-                pages.append(RawPage(i, clean_text(page_text), page_tables, ordered_elements, source_text))
+                pages.append(RawPage(i, clean_text(page_text), page_tables, ordered_elements, source_text,
+                                     yellow_marks(page), layouts))
                 self.page_audit[-1]["table_count"] = len(page_tables)
                 # pdfplumber retains char/layout caches per page unless closed.
                 # RawPage contains plain values, so releasing these is safe.
@@ -1386,6 +1392,32 @@ def ocr_selected_sp_pages(
         },
         errors,
     )
+
+
+def _enable_windows_camelot_image_paths():
+    # Camelot opens its intermediate PNG through OpenCV's narrow-path imread.
+    # Replace only Camelot's image-processing module binding, inside this worker.
+    import os
+    if os.name != "nt":
+        return
+    from camelot import image_processing
+    import cv2
+    import numpy as np
+
+    if image_processing.cv2 is not cv2:
+        return
+
+    class ImageIO:
+        def __getattr__(self, name):
+            return getattr(cv2, name)
+
+        def imread(self, filename, flags=cv2.IMREAD_COLOR):
+            if str(filename).isascii():
+                return cv2.imread(filename, flags)
+            data = np.fromfile(filename, dtype=np.uint8)
+            return cv2.imdecode(data, flags) if data.size else None
+
+    image_processing.cv2 = ImageIO()
 
 
 class PDFReader(BasePDFReader):
@@ -1468,6 +1500,8 @@ class PDFReader(BasePDFReader):
         with fitz.open(self.pdf_path) as doc:
             for i, page in enumerate(doc, start=1):
                 page_heights[i] = float(page.rect.height)
+        if hasattr(camelot, "image_processing"):
+            _enable_windows_camelot_image_paths()
         by_page: Dict[int, List[Any]] = {}
         # Bound the rasterization/table detector batch even for hundreds of pages.
         for start in range(1, len(pages) + 1, 16):
@@ -1521,7 +1555,7 @@ class PDFReader(BasePDFReader):
             if base_has_sky_flowchart or base_has_albumin_flowchart:
                 continue
             kept_elements = [e for e in page.ordered_elements if e.kind != "table"]
-            new_tables = []
+            lattice_boxes = []
             for table_idx, tbl in enumerate(tables_on_page):
                 matrix = []
                 for row in tbl["rows"]:
@@ -1533,11 +1567,7 @@ class PDFReader(BasePDFReader):
 
                 col_centers = []
                 try:
-                    col_boundaries = tbl["cols"]
-                    col_centers = [
-                        (col_boundaries[j] + col_boundaries[j + 1]) / 2.0
-                        for j in range(len(col_boundaries) - 1)
-                    ]
+                    col_centers = [(left + right) / 2 for left, right in tbl["cols"]]
                 except Exception:
                     col_centers = []
 
@@ -1550,11 +1580,12 @@ class PDFReader(BasePDFReader):
                 try:
                     bbox = tuple(float(x) for x in tbl["bbox"])
                     page_h = page_heights.get(page.page_num, 1000.0)
-                    top = page_h - bbox[3]
+                    bbox = (bbox[0], page_h - bbox[3], bbox[2], page_h - bbox[1])
+                    top = bbox[1]
                 except Exception:
                     pass
 
-                new_tables.append(matrix)
+                lattice_boxes.append(bbox)
                 kept_elements.append(OrderedElement(
                     "table", table_text, float(top),
                     {
@@ -1566,11 +1597,16 @@ class PDFReader(BasePDFReader):
                     },
                 ))
 
-            if not new_tables:
+            if not lattice_boxes:
                 continue
+            for element in page.ordered_elements:
+                if element.kind == "table" and not any(
+                    self._bbox_overlaps(element.meta.get("bbox"), box) for box in lattice_boxes
+                ):
+                    kept_elements.append(element)
             kept_elements.sort(key=lambda e: (e.top, 0 if e.kind == "text" else 1))
             page.ordered_elements = kept_elements
-            page.tables = new_tables
+            page.tables = [e.meta["table"] for e in kept_elements if e.kind == "table"]
             page.text = "\n".join(e.text for e in kept_elements if e.kind == "text")
         return self._recover_unreadable_text_pages(pages)
 

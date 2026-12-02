@@ -505,7 +505,10 @@ def grounded_verdict(response: GroundedPermitResponse, candidates: list[PermitCa
     status = "검수불합격" if any(c.status == "FAIL" for c in accepted) else (
         "검수보류" if any(c.status == "HOLD" for c in accepted) else "검수합격")
     # Match the existing judgement contract, preserving only source-derived quotations.
-    return {"status": status, "reason": response.reason, "permit_match_status": "matched",
+    reason = response.reason
+    if status == "검수보류":
+        reason = " / ".join(f"조건 {c.clause_id}: {c.reason}" for c in accepted if c.status == "HOLD")
+    return {"status": status, "reason": reason, "permit_match_status": "matched",
             "matched_permit_test": (candidate.stage if candidate.stage.split(" > ")[-1] == candidate.title else
                                     f"{candidate.stage} > {candidate.title}" if candidate.stage else candidate.title),
             "permit_basis": candidate.text,

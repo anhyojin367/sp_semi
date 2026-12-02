@@ -400,7 +400,7 @@ def test_final_page_cannot_present_api_failure_as_document_holds(monkeypatch, tm
     artifacts = {"after_result": SimpleNamespace(metadata=metadata)}
     monkeypatch.setattr(bridge, "ensure_judgement_artifacts", lambda **kwargs: artifacts)
     bridge.render_final_judgement_page(selected_doc=SimpleNamespace(path=tmp_path / "sp.pdf"), original_csv_dir=None)
-    assert len(errors) == 1 and "CLOVA" in errors[0] and "재시도" in errors[0]
+    assert len(errors) == 1 and app.MODEL_SERVICE_NAME in errors[0] and "재시도" in errors[0]
 
 
 def test_aggregate_cache_key_changes_with_permit_evaluation_schema(monkeypatch, tmp_path):
@@ -520,7 +520,7 @@ def test_simulation_never_substitutes_static_results_on_error(monkeypatch, tmp_p
     assert app._render_inline_simulation("제품", pdf) == 0.0
     assert errors
     if failure == "llm_failure":
-        assert "CLOVA" in errors[0]
+        assert app.MODEL_SERVICE_NAME in errors[0]
     if failure != "unknown_document":
         assert received == [missing_permit], "Missing linked permits must not silently become no permit"
 

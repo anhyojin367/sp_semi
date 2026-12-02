@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+from sp_pdf_judger.config import MODEL_SERVICE_NAME
 import csv
 import base64
 import hashlib
@@ -2458,7 +2459,7 @@ def render_final_judgement_page(
     progress_slot.empty()
 
     if _has_runtime_llm_failure(artifacts):
-        st.error("CLOVA 호출 실패로 최종 판정이 완료되지 않았습니다. 연결 및 API 설정을 확인한 뒤 첫 화면의 '검수 진행'으로 재시도하세요. 실패 기록은 보존됩니다.")
+        st.error(f"{MODEL_SERVICE_NAME} 호출 실패로 최종 판정이 완료되지 않았습니다. 연결 및 API 설정을 확인한 뒤 첫 화면의 '검수 진행'으로 재시도하세요. 실패 기록은 보존됩니다.")
         return
 
     result = artifacts["after_result"]

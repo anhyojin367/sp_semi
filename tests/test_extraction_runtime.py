@@ -13,6 +13,7 @@ from sp_pdf_judger.extraction_runtime import (
 
 class _FakePdfPage:
     def __init__(self, lines):
+        self.rects = []
         self.images = []
         self.curves = []
         self.width = 595

@@ -5,6 +5,7 @@ headers take precedence over our adaptive pacing. Never log request text/keys.
 """
 from __future__ import annotations
 
+from .config import MODEL_SERVICE_NAME
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -49,13 +50,13 @@ class ClovaServiceError(RuntimeError):
 
 
 _MESSAGES = {
-    "rate_limit": "CLOVA 호출 한도 또는 서비스 혼잡으로 요청이 제한되었습니다",
-    "timeout": "CLOVA 응답 대기 시간이 초과되었습니다",
-    "connection": "CLOVA 서버에 연결하지 못했습니다",
-    "authentication": "CLOVA 인증 또는 접근 권한을 확인해야 합니다",
-    "request": "CLOVA 요청 설정 또는 입력 크기를 확인해야 합니다",
-    "response": "CLOVA 응답 형식을 검증하지 못했습니다",
-    "service": "CLOVA 서비스 요청을 완료하지 못했습니다",
+    "rate_limit": f"{MODEL_SERVICE_NAME} 호출 한도 또는 서비스 혼잡으로 요청이 제한되었습니다",
+    "timeout": f"{MODEL_SERVICE_NAME} 응답 대기 시간이 초과되었습니다",
+    "connection": f"{MODEL_SERVICE_NAME} 서버에 연결하지 못했습니다",
+    "authentication": f"{MODEL_SERVICE_NAME} 인증 또는 접근 권한을 확인해야 합니다",
+    "request": f"{MODEL_SERVICE_NAME} 요청 설정 또는 입력 크기를 확인해야 합니다",
+    "response": f"{MODEL_SERVICE_NAME} 응답 형식을 검증하지 못했습니다",
+    "service": f"{MODEL_SERVICE_NAME} 서비스 요청을 완료하지 못했습니다",
 }
 
 
@@ -203,9 +204,9 @@ def completion_with_backoff(client, request, *, max_attempts: int | None = None)
             while time.monotonic() < end:
                 remaining_wait = end - time.monotonic()
                 if wait > 2:
-                    _progress(f"CLOVA 호출 간격 조절 · 재요청까지 {math.ceil(remaining_wait)}초 · 시도 {attempt + 1}/{attempt_limit}")
+                    _progress(f"{MODEL_SERVICE_NAME} 호출 간격 조절 · 재요청까지 {math.ceil(remaining_wait)}초 · 시도 {attempt + 1}/{attempt_limit}")
                 time.sleep(min(1, remaining_wait))
-            _progress(f"CLOVA 응답 대기 · 시도 {attempt + 1}/{attempt_limit}")
+            _progress(f"{MODEL_SERVICE_NAME} 응답 대기 · 시도 {attempt + 1}/{attempt_limit}")
             gate["next"] = time.monotonic() + gate["interval"]
             kwargs = dict(request, timeout=min(REQUEST_TIMEOUT_SECONDS, max(.1, deadline - time.monotonic())))
             try:
@@ -240,11 +241,16 @@ def completion_with_backoff(client, request, *, max_attempts: int | None = None)
                 if retryable:
                     gate["next"] = max(gate["next"], time.monotonic() + delay)
                 safe = last_error.as_dict()
-                print(f"[CLOVA_REQUEST_ERROR] kind={safe['kind']} http={safe['status_code']} "
+                body = getattr(exc, "body", {})
+                detail = body.get("error", body) if isinstance(body, dict) else {}
+                param = detail.get("param") if isinstance(detail, dict) else None
+                hint = param if param in ("model", "messages", "reasoning_effort", "max_completion_tokens",
+                                          "response_format", "temperature") else "-"
+                print(f"[{MODEL_SERVICE_NAME}_REQUEST_ERROR] param={hint} kind={safe['kind']} http={safe['status_code']} "
                       f"code={safe['provider_code'] or '-'} attempt={attempt + 1}/{attempt_limit}", flush=True)
                 if not retryable or attempt + 1 >= attempt_limit or gate["next"] >= deadline:
                     raise last_error from exc
-                _progress(f"CLOVA {last_error.kind} · {math.ceil(delay)}초 후 제한 재시도 {attempt + 2}/{attempt_limit}")
+                _progress(f"{MODEL_SERVICE_NAME} {last_error.kind} · {math.ceil(delay)}초 후 제한 재시도 {attempt + 2}/{attempt_limit}")
         finally:
             gate["lock"].release()
     raise last_error

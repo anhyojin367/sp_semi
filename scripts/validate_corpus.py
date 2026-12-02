@@ -44,6 +44,13 @@ EXPECTED_TEST_PASSES = {
     "D15": [("Component A", "무균시험", "x")],
     "D16": [("Component A", "무균시험", "불검출")],
 }
+for case in ("D00", "D06"):
+    EXPECTED_TEST_PASSES.setdefault(case, []).extend([
+        ("CHO 마스터 세포주", "③ 유정란접종시험", "95%, 혈구응집반응 없음, 95%"),
+        ("Component A 중간체원액", "성상", "투명한 액상"),
+        ("Component B 중간체원액", "성상", "황색의 액상"),
+        ("시험", "성상", "약간 탁한 액상"),
+    ])
 
 
 def engine_fingerprint():
@@ -101,7 +108,7 @@ def main():
     output = args.output_dir or ROOT / ".local_validation" / ("live" if args.live else "integrated_offline")
     output.mkdir(parents=True, exist_ok=True)
     if args.live:
-        os.environ["CLOVA_RESPONSE_CACHE_DIR"] = str(ROOT / ".local_validation" / "clova_response_cache")
+        os.environ["SP_FRESH_VALIDATION"] = "1"
     permits = sorted((ROOT / "더미데이터").glob("*허가문서*.pdf"))
     if not permits:
         raise SystemExit("Private permit fixture is missing")
@@ -146,6 +153,8 @@ def main():
                   "missing_passes=", audit["missing_test_passes"],
                   "normal_false_positives=", audit["normal_false_positives"],
                   "llm_calls=", result.metadata["llm_call_count"], flush=True)
+            for item in audit["unexpected_holds"]:
+                print(f"{key} 예상 밖 보류 · {item['section']} / {item['test']} · {item['reason']}", flush=True)
             if audit["engine_changed_during_run"] or audit["missing_rules"] or audit["missing_test_failures"] or audit["missing_test_passes"] or audit["normal_false_positives"] or audit["missing_dependency_links"] or (args.live and not audit["live_contract_complete"]):
                 failures.append(key)
     return bool(failures)

@@ -17,6 +17,7 @@ from .config import (
     CLOVA_BASE_URL,
     CLOVA_MAX_COMPLETION_TOKENS,
     DEFAULT_CLOVA_MODEL,
+    USE_ELICE,
     FAIL_LABEL,
     HOLD_LABEL,
     PASS_LABEL,
@@ -55,6 +56,11 @@ def resolve_clova_execution_settings(
     env_key = os.getenv("CLOVA_API_KEY") or CLOVA_API_KEY
     env_model = os.getenv("CLOVA_MODEL") or DEFAULT_CLOVA_MODEL
     env_base_url = os.getenv("CLOVA_BASE_URL") or CLOVA_BASE_URL
+
+    if USE_ELICE:
+        env_key = os.getenv("ELICE_API_KEY", "").strip()
+        env_model = DEFAULT_CLOVA_MODEL
+        env_base_url = CLOVA_BASE_URL
 
     resolved_key = (api_key or env_key or "").strip()
     if resolved_key in _PLACEHOLDER_CLOVA_API_KEYS:
