@@ -11,6 +11,22 @@ from sp_pdf_judger.stage_csv_exporter import _status_from_explicit_reason as csv
 from sp_pdf_judger.ui_html import _status_from_explicit_reason as html_status
 
 
+def test_short_explanation_requires_recorded_mapping_and_pass():
+    from sp_pdf_judger.ui_html import _render_reason_box
+
+    ev = SimpleNamespace(comparison_completed=True, final_status=PASS_LABEL,
+                         result="x", criteria="해당 사항 없음", normalized_criteria="기준 원문",
+                         normalized_result="해당 사항 없음", reason="검토 기록")
+    assert "표기 규칙에서" not in _render_reason_box(ev)
+    ev.reason += "\nMD 결과 표기 사전: 'x' → '해당 사항 없음'"
+    markup = _render_reason_box(ev)
+    assert "‘x’의 의미는 ‘해당 사항 없음’" in markup
+    assert "<details" in markup and "기준 원문" in markup and "검토 기록" in markup
+    for status in (FAIL_LABEL, HOLD_LABEL):
+        ev.final_status = status
+        assert "기준을 충족합니다" not in _render_reason_box(ev)
+
+
 @pytest.mark.parametrize("status,key", [(PASS_LABEL, "passed"), (FAIL_LABEL, "failed"), (HOLD_LABEL, "held")])
 @pytest.mark.parametrize("reason", [
     "SP 기재 기준만 비교하면 충족입니다. 최종 판정에는 허가서 기준을 우선 적용합니다.",

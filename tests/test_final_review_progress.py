@@ -46,6 +46,9 @@ def test_deferred_review_does_not_hide_a_completed_failure(monkeypatch, tmp_path
 
 
 def test_pending_final_page_shows_progress_and_back_remains_responsive(monkeypatch):
+    # This navigation test uses a pending fake job and needs no deployment secrets.
+    monkeypatch.setattr(bridge, "resolve_clova_execution_settings",
+                        lambda: ("test-only", "mock", "https://mlapi.run/mock"))
     future = Future()
     job = SimpleNamespace(future=future, snapshot=lambda: ("허가서 기준 대조 12/92", 34.9))
     requests = []
