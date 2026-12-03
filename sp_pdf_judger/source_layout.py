@@ -1,5 +1,9 @@
 """Preserve ruled cells and flattened yellow marks in PDF page coordinates."""
 from html import escape
+from pathlib import Path
+import re
+
+import fitz
 
 from pdfplumber.utils import extract_text
 
@@ -50,3 +54,74 @@ def table_html(layout):
             row.append(f'<td rowspan="{h}" colspan="{w}">{value}</td>')
         rows.append("<tr>" + "".join(row) + "</tr>")
     return '<table border="1" style="border-collapse:collapse">' + "".join(rows) + "</table>"
+
+
+TABLE_STYLE = """
+<style>
+.sp-source-grid {max-width:100%;overflow-x:auto;margin:12px 0 18px;white-space:normal}
+.sp-source-grid table {width:100%;min-width:24rem;color:#172554;background:white;line-height:1.55}
+.sp-source-grid td {border:1px solid #b9c7da;padding:10px 14px;vertical-align:middle;
+  white-space:pre-line;overflow-wrap:break-word;word-break:keep-all}
+.sp-source-grid tr:first-child td {background:#edf3fa;font-weight:700}
+.sp-source-grid td[rowspan]:first-child {background:#f4f7fb}
+@media(max-width:640px) {
+  .sp-test-field {grid-template-columns:minmax(0,1fr) auto!important;gap:6px!important}
+  .sp-test-field > :first-child {grid-column:1/-1}
+  .sp-review-tree details, .sp-review-tree .sp-leaf {margin-left:0!important;padding-inline:4px!important}
+}
+</style>
+"""
+
+
+def _grid(markup):
+    return '<div class="sp-source-grid" tabindex="0">' + markup + '</div>'
+
+
+def page_tables(pdf_path, numbers):
+    """Read only relevant pages. Strict lines exclude shaded text backgrounds."""
+    result = {}
+    if not pdf_path or not Path(pdf_path).is_file() or not numbers:
+        return result
+    try:
+        with fitz.open(pdf_path) as pdf:
+            for number in sorted(numbers):
+                if not 1 <= number <= len(pdf):
+                    continue
+                page = pdf[number - 1]
+                for table in page.find_tables(strategy="lines_strict").tables:
+                    if table.row_count < 2 or table.col_count < 2:
+                        continue
+                    matrix = table.extract()
+                    layout = table_layout(table, matrix)
+                    result.setdefault(number, []).append((matrix, _grid(table_html(layout))))
+    except (OSError, RuntimeError, ValueError, IndexError, AttributeError, TypeError):
+        # Older reviews may lack the PDF or have unsupported page geometry.
+        return result
+    return result
+
+
+def _cell_key(matrix):
+    return tuple(tuple("".join((cell or "").split()) for cell in row) for row in matrix)
+
+
+def information_html(text, tables=()):
+    """Replace rectangular pipe blocks in place. Only restore spans on an exact cell match."""
+    parts = []
+    for block in re.split(r"((?:^[^\n]*\|[^\n]*(?:\n|$))+)", text, flags=re.M):
+        lines = block.splitlines()
+        if len(lines) < 2 or not all("|" in line for line in lines):
+            parts.append(escape(block))
+            continue
+        matrix = [[cell.strip() for cell in line.split("|")] for line in lines]
+        if len({len(row) for row in matrix}) != 1:
+            parts.append(escape(block))
+            continue
+        key = _cell_key(matrix)
+        matches = [markup for cells, markup in tables if _cell_key(cells) == key]
+        if len(matches) == 1:
+            parts.append(matches[0])
+        else:
+            rows = "".join("<tr>" + "".join("<td>" + escape(cell) + "</td>" for cell in row)
+                           + "</tr>" for row in matrix)
+            parts.append(_grid('<table style="border-collapse:collapse">' + rows + '</table>'))
+    return "".join(parts)

@@ -16,6 +16,7 @@ from .config import FAIL_LABEL, HOLD_LABEL, PASS_LABEL, STATUS_COLORS
 from .schemas import ProcessingResult, Summary, TreeNode
 from .utils import html_escape
 from .review_presentation import render_reason
+from .source_layout import TABLE_STYLE, information_html, page_tables
 from .permit_text_view import (
     EMPTY_VIEW,
     permit_reason_view,
@@ -160,18 +161,26 @@ def _render_section1_pdf_pages(result: ProcessingResult) -> str:
 
     excluded_pages = set(getattr(result, "manufacturing_summary_page_numbers", []) or [])
     image_html: list[str] = []
-    for page_number in _section1_pdf_page_numbers(result):
-        if page_number in excluded_pages:
-            continue
-
+    numbers = set(_section1_pdf_page_numbers(result)) - excluded_pages
+    layouts = page_tables(pdf_path, numbers)
+    for page_number in sorted(numbers):
         image_path = _render_result_pdf_page(pdf_path, page_number)
-        if not image_path or not image_path.exists():
+        tables = "".join(markup for _, markup in layouts.get(page_number, []))
+        original = ""
+        if image_path and image_path.exists():
+            original = (f'<img alt="일반정보 원문 {page_number}쪽" '
+                        f'src="data:image/png;base64,{_image_file_to_base64(image_path)}" />')
+        if not original and not tables:
             continue
+        if tables and original:
+            original = (f'<details><summary style="cursor:pointer;padding:12px">표 외 내용과 원문 전체 보기'
+                        f'</summary>{original}</details>')
         image_html.append(
             f"""
             <figure class="section-one-pdf-page">
               <figcaption>원문 페이지 {page_number}</figcaption>
-              <img src="data:image/png;base64,{_image_file_to_base64(image_path)}" />
+              {tables}
+              {original}
             </figure>
             """
         )
@@ -659,7 +668,10 @@ def _status_light(status: str | None, reason: str | None = None) -> str:
     else:
         color = "#d1d5db"
 
-    return f'<span style="display:inline-block;width:18px;height:18px;border-radius:50%;background:{color};box-shadow:0 0 0 4px rgba(17,24,39,0.06);"></span>'
+    label = {PASS_LABEL: "충족", FAIL_LABEL: "불충족", HOLD_LABEL: "보류"}.get(status, "미판정")
+    return (f'<span style="display:inline-flex;align-items:center;gap:6px;white-space:nowrap;font-weight:800;">'
+            f'<span aria-hidden="true" style="width:12px;height:12px;border-radius:50%;background:{color};"></span>'
+            f'{label}</span>')
 
 
 def _kv_line(label: str, value: str | None, status: str | None = None) -> str:
@@ -669,12 +681,12 @@ def _kv_line(label: str, value: str | None, status: str | None = None) -> str:
         return ""
 
     status_html = _status_light(status) if status else ""
-    grid_cols = "min(26%,150px) minmax(0,1fr)" + (" 44px" if status_html else "")
+    grid_cols = "min(26%,150px) minmax(0,1fr)" + (" auto" if status_html else "")
 
     return f"""
-    <div style="display:grid;grid-template-columns:{grid_cols};column-gap:18px;align-items:end;margin-top:14px;font-size:18px;">
+      <div class="sp-test-field" style="display:grid;grid-template-columns:{grid_cols};column-gap:18px;align-items:end;margin-top:14px;font-size:18px;">
       <div style="font-weight:900;color:#111827;line-height:1.2;font-size:18px;">{html_escape(label)}</div>
-      <div style="color:#111827;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7;padding:0 1px 9px 1px;border-bottom:1px solid #9ca3af;font-size:18px;">{html_escape(display_value)}</div>
+        <div style="min-width:0;color:#111827;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7;padding:0 1px 9px 1px;border-bottom:1px solid #9ca3af;font-size:18px;">{information_html(display_value)}</div>
       {f'<div style="display:flex;align-items:center;justify-content:center;padding-bottom:9px;">{status_html}</div>' if status_html else ''}
     </div>
     """
@@ -727,7 +739,7 @@ def _render_lot_table(ev) -> str:
             )
 
         return f"""
-        <div style="display:grid;grid-template-columns:150px 1fr;column-gap:18px;align-items:start;margin-top:14px;font-size:18px;">
+        <div class="sp-test-field" style="display:grid;grid-template-columns:min(26%,150px) minmax(0,1fr);column-gap:18px;align-items:start;margin-top:14px;font-size:18px;">
           <div style="font-weight:900;color:#111827;line-height:1.2;padding-top:12px;font-size:18px;">시험결과</div>
           <div style="padding:0 0 10px 0;border-bottom:1px solid #9ca3af;overflow-x:auto;">
             <table style="width:100%;border-collapse:collapse;background:#ffffff;">
@@ -763,7 +775,7 @@ def _render_lot_table(ev) -> str:
         )
 
     return f"""
-    <div style="display:grid;grid-template-columns:150px 1fr;column-gap:18px;align-items:start;margin-top:14px;font-size:18px;">
+    <div class="sp-test-field" style="display:grid;grid-template-columns:min(26%,150px) minmax(0,1fr);column-gap:18px;align-items:start;margin-top:14px;font-size:18px;">
       <div style="font-weight:900;color:#111827;line-height:1.2;padding-top:12px;font-size:18px;">시험결과</div>
       <div style="padding:0 0 10px 0;border-bottom:1px solid #9ca3af;overflow-x:auto;">
         <table style="width:100%;border-collapse:collapse;background:#ffffff;">
@@ -842,6 +854,18 @@ def _render_reason_box(ev, *, permit_view=EMPTY_VIEW) -> str:
         </div>
         """
 
+    # Only explain a recorded interpretation. Never infer a new verdict from the wording.
+    original = (getattr(ev, "result", "") or "").strip()
+    criteria = (getattr(ev, "criteria", "") or "").strip()
+    explanation = ""
+    if not rows and getattr(ev, "final_status", None) == PASS_LABEL and criteria and original:
+        alias = re.search(r"(?m)^MD 결과 표기 사전: '([^']+)' → '([^']+)'", ev.reason or "")
+        if alias and alias.group(1) == original:
+            explanation = f"이 시험의 표기 규칙에서 ‘{original}’의 의미는 ‘{alias.group(2)}’입니다."
+        elif original == "불검출" and "".join(criteria.split()) == "균이확인되지않아야함":
+            explanation = "이 시험에서 ‘불검출’은 균이 확인되지 않았다는 뜻입니다."
+        if explanation:
+            explanation += f" 따라서 ‘{criteria}’ 기준을 충족합니다."
     if readable_quotes:
         # Expanded excerpts use the same source-aware presentation as the
         # main explanation. Raw criteria/evidence remain in the review data;
@@ -852,6 +876,12 @@ def _render_reason_box(ev, *, permit_view=EMPTY_VIEW) -> str:
                        '원래 서식은 연결된 허가서 PDF에서 확인할 수 있습니다.</p>'
                        + "".join('<blockquote style="margin:10px 0;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;">'
                                  + html_escape(q) + '</blockquote>' for q in readable_quotes) + '</details>')
+
+    if explanation:
+        reason_html = (html_escape(explanation)
+                       + '<details style="margin-top:10px"><summary style="cursor:pointer">판정 근거와 적용 규칙 보기</summary>'
+                       + reason_html + normalized + '</details>')
+        normalized = ""
 
     return f"""
     <div style="margin-top:20px;padding:20px 22px;border-radius:16px;background:linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);border:1px solid #dbe3ea;border-left:6px solid #111827;">
@@ -868,6 +898,15 @@ def _has_visible_judgement(ev) -> bool:
     return bool(getattr(ev, "comparison_completed", False) or (
         getattr(ev, "final_status", None) == HOLD_LABEL and getattr(ev, "reason", None)
     ))
+
+
+def _page_reference(record):
+    start = getattr(record, "page_start", None)
+    end = getattr(record, "page_end", None) or start
+    if not start or start < 1:
+        return ""
+    pages = f"{start}–{end}" if end > start else str(start)
+    return f'<small style="display:block;margin-top:6px;font-size:14px;color:#475569;font-weight:500">PDF {pages}쪽</small>'
 
 
 def _render_test_leaf(node: TreeNode, depth_px: int, *, permit_view=EMPTY_VIEW) -> str:
@@ -915,21 +954,26 @@ def _render_test_leaf(node: TreeNode, depth_px: int, *, permit_view=EMPTY_VIEW) 
     return f"""
     {section_anchor_html}
     {anchor_html}
-    <div{id_attr} style="scroll-margin-top:95px;margin-left:{depth_px}px;border:1px solid #e5e7eb;border-radius:16px;background:#ffffff;margin-top:14px;overflow:hidden;">
+    <div{id_attr} class="sp-leaf" style="scroll-margin-top:95px;margin-left:{depth_px}px;border:1px solid #e5e7eb;border-radius:16px;background:#ffffff;margin-top:14px;overflow:hidden;">
       <div style="padding:20px 22px 10px 22px;font-size:22px;font-weight:900;color:#111827;">
         <span>{html_escape(node.title)}</span>
+        {_page_reference(ev)}
       </div>
       <div style="padding:6px 22px 22px 22px;">{body}</div>
     </div>
     """
 
 
-def _render_content_leaf(node: TreeNode, depth_px: int) -> str:
+def _render_content_leaf(node: TreeNode, depth_px: int, layouts=None) -> str:
     content = "\n\n".join([x for x in node.info_lines if _normalize_display_value(x)])
 
     if not content:
         return ""
 
+    record = getattr(node, "source_record", None)
+    start = getattr(record, "page_start", None) or node.page_start or 0
+    end = getattr(record, "page_end", None) or node.page_end or start
+    tables = [table for page in range(start, end + 1) for table in (layouts or {}).get(page, [])]
     section_anchor_html = _render_section_number_anchor(_node_section_number(node))
     anchor_html = _render_mfg_stage_anchors_for_node(node)
     primary_anchor = _primary_mfg_stage_anchor_id_for_node(node)
@@ -938,12 +982,13 @@ def _render_content_leaf(node: TreeNode, depth_px: int) -> str:
     return f"""
     {section_anchor_html}
     {anchor_html}
-    <div{id_attr} style="scroll-margin-top:95px;margin-left:{depth_px}px;border:1px solid #e5e7eb;border-radius:16px;background:#ffffff;margin-top:14px;overflow:hidden;">
+    <div{id_attr} class="sp-leaf" style="scroll-margin-top:95px;margin-left:{depth_px}px;border:1px solid #e5e7eb;border-radius:16px;background:#ffffff;margin-top:14px;overflow:hidden;">
       <div style="padding:20px 22px 10px 22px;font-size:22px;font-weight:900;color:#111827;">
         <span>{html_escape(node.title)}</span>
+        {_page_reference(record or node)}
       </div>
       <div style="padding:8px 16px 16px 16px;">
-        <div style="white-space:pre-wrap;line-height:1.8;color:#111827;">{html_escape(content)}</div>
+        <div style="white-space:pre-wrap;line-height:1.8;color:#111827;">{information_html(content, tables)}</div>
       </div>
     </div>
     """
@@ -1071,7 +1116,7 @@ def _render_record_content_block(title: str, content: str, depth_px: int) -> str
         <span>{html_escape(title)}</span>
       </div>
       <div style="padding:8px 16px 16px 16px;">
-        <div style="white-space:pre-wrap;line-height:1.8;color:#111827;">{html_escape(content)}</div>
+        <div style="white-space:pre-wrap;line-height:1.8;color:#111827;">{information_html(content)}</div>
       </div>
     </div>
     """
@@ -1150,6 +1195,7 @@ def _render_section(
     records: list[dict[str, Any]] | None = None,
     existing_section_numbers: set[str] | None = None,
     permit_view=EMPTY_VIEW,
+    layouts=None,
 ) -> str:
     section_anchor_html = _render_section_number_anchor(_node_section_number(node))
     anchor_html = _render_mfg_stage_anchors_for_node(node)
@@ -1168,7 +1214,7 @@ def _render_section(
         if child.node_type == "test":
             inner += _render_test_leaf(child, depth_px=18, permit_view=permit_view)
         elif child.node_type == "content":
-            inner += _render_content_leaf(child, depth_px=18)
+            inner += _render_content_leaf(child, depth_px=18, layouts=layouts)
         else:
             inner += _render_section(
                 child,
@@ -1176,6 +1222,7 @@ def _render_section(
                 records=records,
                 existing_section_numbers=existing_section_numbers,
                 permit_view=permit_view,
+                layouts=layouts,
             )
 
     # 05_records.json에는 있는데 최종 tree 렌더링에서 빠진 1.2 제조요약정보를
@@ -1466,6 +1513,12 @@ def render_result_html(result: ProcessingResult) -> str:
     else:
         records = _load_records_json_for_ui(result)
         existing_section_numbers = _collect_tree_section_numbers(judgement_nodes)
+        pages = set()
+        for record in getattr(result, "extracted_records", []) or []:
+            if record.record_type == "content" and "|" in (record.content or ""):
+                start = record.page_start or 0
+                pages.update(range(start, (record.page_end or start) + 1))
+        layouts = page_tables(getattr(result, "pdf_path", None), pages)
 
         body = "".join(
             _render_section(
@@ -1474,8 +1527,9 @@ def render_result_html(result: ProcessingResult) -> str:
                 records=records,
                 existing_section_numbers=existing_section_numbers,
                 permit_view=permit_view,
+                layouts=layouts,
             )
             for node in judgement_nodes
         )
 
-    return styles + body
+    return styles + TABLE_STYLE + '<div class="sp-review-tree">' + body + '</div>'
