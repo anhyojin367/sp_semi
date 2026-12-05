@@ -1361,7 +1361,7 @@ def _render_process_date_summary_card(
     return f"""
     <div class="mfg-date-side-card {status_class}{inline_class}" style="left:{left_css}; top:{top:.2f}%;">
         <div class="mfg-date-side-kicker">{html.escape(page_text or "제조요약도")}</div>
-        <div class="mfg-date-side-title">정합성 검증-선행 검증</div>
+        <div class="mfg-date-side-title">제조요약도 일자 순서 검증</div>
         <div class="mfg-date-side-badge">{html.escape(status or "미판정")}</div>
         <div class="mfg-date-side-body">{html.escape(lead_line)}</div>
         {details_html}

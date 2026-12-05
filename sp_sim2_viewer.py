@@ -57,7 +57,10 @@ def build_simulation_html(
     final_url: str = "",
     permit_enabled: bool = True,
 ) -> str:
-    return (_TEMPLATE
+    template = _TEMPLATE
+    if json.loads(_safe_graph_json(graph_json)).get("document_animation"):
+        template = template.replace('<script async src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>', '')
+    return (template
         .replace("__GRAPH_JSON__", _safe_graph_json(graph_json))
         .replace("__PRODUCT__", _escape_js(product_name))
         .replace("__FINAL_URL__", _escape_js(final_url or "?view=judge_final"))
@@ -77,8 +80,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
 *{margin:0;padding:0;box-sizing:border-box}
 html,body{min-height:100%;height:auto}
 body{font-family:'Malgun Gothic','Apple SD Gothic Neo','Noto Sans KR',sans-serif;background:#eef5ff;color:#102033;overflow:auto}
-#root{display:flex;flex-direction:column;min-height:1100px;height:auto;gap:10px;padding:8px}
-#stage{flex:1;position:relative;border-radius:18px;overflow:hidden;min-height:1010px;
+#root{display:flex;flex-direction:column;min-height:0;height:100dvh;gap:10px;padding:8px}
+#stage{flex:1;position:relative;border-radius:18px;overflow:auto;min-height:0;
   border:1px solid rgba(148,163,184,.55);background:#f8fbff;
   box-shadow:0 18px 44px rgba(15,23,42,.12),inset 0 1px 0 rgba(255,255,255,.82)}
 #main-svg{display:block;width:100%;height:100%}
@@ -86,7 +89,7 @@ body{font-family:'Malgun Gothic','Apple SD Gothic Neo','Noto Sans KR',sans-serif
   gap:18px;padding:0 16px;
   background:linear-gradient(180deg,#ffffff,#eaf3ff);
   border:1px solid rgba(148,163,184,.62);border-radius:12px}
-#status-text{font-size:20px;color:#102033;font-weight:900;letter-spacing:.2px}
+#status-bar{height:auto;min-height:42px;flex-wrap:wrap;padding:5px 10px}#status-text{overflow-wrap:anywhere;font-size:clamp(14px,1.3vw,20px);color:#102033;font-weight:900;letter-spacing:.2px}
 #summary-panel{display:none!important;align-items:center;gap:16px;padding:8px 14px;border-radius:12px;
   background:#ffffff;border:1px solid rgba(191,215,240,.95);box-shadow:0 6px 18px rgba(15,23,42,.08)}
 #summary-panel.on{display:flex}
@@ -159,7 +162,8 @@ body{font-family:'Malgun Gothic','Apple SD Gothic Neo','Noto Sans KR',sans-serif
       <span class="summary-metric hold"><i class="summary-dot"></i><b id="sum-hold">0</b></span>
       <span class="summary-metric fail"><i class="summary-dot"></i><b id="sum-fail">0</b></span>
     </div>
-    <span id="status-text">AI 검수 시뮬레이션을 시작합니다.</span>
+    <span id="status-text">Start를 누르면 검수 과정이 재생됩니다.</span>
+    <button type="button" id="zoom" style="padding:6px 12px;border:1px solid #94a3b8;border-radius:8px;background:white;color:#102033;cursor:pointer">확대</button>
   </div>
 </div>
 
@@ -183,18 +187,28 @@ const layers=DATA.layers.filter(l=>Array.isArray(l)&&l.length);
 const cols=layers.length;
 const maxLanes=Math.max(1,...layers.map(l=>l.length));
 const denseGraph=maxLanes>=4;
-const GRAPH_PAD=96;
+const documentMotion=DATA.document_animation===true;
+const GRAPH_PAD=documentMotion?155:96;
 const stageEl=document.getElementById('stage');
-const graphHeight=Math.max(517, 190+(maxLanes-1)*(denseGraph?88:145));
+const graphHeight=documentMotion?Math.max(520,220+(maxLanes-1)*104):Math.max(517, 190+(maxLanes-1)*(denseGraph?88:145));
 const VH=graphHeight+303;
-const VW=Math.max(1650, GRAPH_PAD*2+cols*(denseGraph?212:166));
+const VW=Math.max(1650, GRAPH_PAD*2+cols*(documentMotion?360:(denseGraph?212:166)));
 const A_Y0=48, A_Y1=graphHeight-14;
 const B_Y0=graphHeight+16, B_Y1=VH-18;
 stageEl.style.overflowX='auto';
 const svg=document.getElementById('main-svg');
 svg.setAttribute('viewBox',`0 0 ${VW} ${VH}`);
-svg.style.minWidth=Math.round(VW*.66)+'px';
-svg.style.minHeight=Math.round(VH*.66)+'px';
+svg.style.minWidth='680px';
+svg.style.minHeight=Math.ceil(680*VH/VW)+'px';
+svg.setAttribute('preserveAspectRatio','xMidYMid meet');
+const zoom=document.getElementById('zoom');
+let enlarged=false;
+zoom.addEventListener('click',()=>{
+  enlarged=!enlarged;
+  svg.style.minWidth=(enlarged?VW:680)+'px';
+  svg.style.minHeight=(enlarged?VH:Math.ceil(680*VH/VW))+'px';
+  zoom.textContent=enlarged?'전체 보기':'확대';
+});
 const divY=graphHeight;
 const dv=document.getElementById('divider');
 dv.setAttribute('x1',20);dv.setAttribute('x2',VW-20);dv.setAttribute('y1',divY);dv.setAttribute('y2',divY);
@@ -226,22 +240,22 @@ const edgeL=document.getElementById('edge-layer'),flowL=document.getElementById(
 const nodesById={};
 DATA.nodes.forEach(n=>{nodesById[n.id]=n});
 const maxBoxForCols=cols>1?((VW-GRAPH_PAD*2)/cols-22):282;
-const BW=Math.max(denseGraph?176:104,Math.min(denseGraph?276:282,maxBoxForCols)),BH=denseGraph?48:82;
+const BW=documentMotion?220:Math.max(denseGraph?176:104,Math.min(denseGraph?276:282,maxBoxForCols)),BH=documentMotion?52:(denseGraph?48:82);
 const AX0=GRAPH_PAD+BW/2,AX1=VW-GRAPH_PAD-BW/2;
 const colX=i=>cols>1?AX0+i*(AX1-AX0)/(cols-1):(AX0+AX1)/2;
-const laneSpan=denseGraph?88:145;
+const laneSpan=documentMotion?104:(denseGraph?88:145);
 const aMid=(A_Y0+A_Y1)/2-4;
 layers.forEach((layer,li)=>{
   const k=layer.length;
   layer.forEach((nid,lane)=>{
     const nd=nodesById[nid]; if(!nd)return;
     nd._cx=colX(li);
-    nd._cy=aMid-(k-1)*laneSpan/2+lane*laneSpan;
+    nd._cy=(documentMotion?aMid+48:aMid)-(k-1)*laneSpan/2+lane*laneSpan;
     nd._x0=nd._cx-BW/2; nd._y0=nd._cy-BH/2;
     nd._x1=nd._cx+BW/2; nd._y1=nd._cy+BH/2;
   });
 });
-if(denseGraph){
+if(denseGraph&&!documentMotion){
   const botTopSafety=123; // dense graphs keep bots closer to nodes so the graph stays above the process lane.
   const minNodeTop=Math.min(...DATA.nodes.filter(n=>n._y0!==undefined).map(n=>n._y0));
   const shiftY=Math.max(0,Math.min(74,botTopSafety-minNodeTop));
@@ -291,6 +305,7 @@ topo.forEach(nid=>{
   g.appendChild(svgEl('circle',{cx:n._x0,cy:n._cy,r:5,fill:'#ffffff',stroke:C_LINE,'stroke-width':1.8}));
   g.appendChild(svgEl('circle',{cx:n._x1,cy:n._cy,r:5,fill:'#ffffff',stroke:C_LINE,'stroke-width':1.8}));
   const label=n.label;
+  if(documentMotion && DATA.summary_only.includes(nid))rect.setAttribute('stroke-dasharray','5 4');
   const tx=svgEl('text',{x:n._cx,y:n._cy,fill:C_TEXT,'font-size':denseGraph?'19px':'22px','font-weight':'900',
     'text-anchor':'middle','dominant-baseline':'central'}); tx.textContent=label;
   g.appendChild(tx);
@@ -653,7 +668,7 @@ const judgeGroupX=GROUP_PAD+valW+GROUP_GAP+refW/2;
 const refY=groupY;
 pipeSegmentGroup('judge-ref-group',judgeGroupX,refY,refW,groupH,[
   {id:'pharm',icon:'📘',lines:['약전'],color:C_B},
-  {id:'permit',icon:'📑',lines:['허가서'],color:C_PU},
+  {id:'permit',icon:'📑',lines:[PERMIT_ENABLED?'허가서':'허가서 미연계'],color:C_PU},
   {id:'sym',icon:'⚖',lines:['기호사전'],color:C_H},
   {id:'bio',icon:'📗',lines:['생기법'],color:C_P}
 ],'rgba(37,99,235,.42)');
@@ -681,6 +696,7 @@ function chipDim(id){const p=PNODE[id];p.rect.setAttribute('stroke',p.restStroke
 // ════════ 봇 ════════
 function createBot(gradId,accent,label){
   const g=svgEl('g',{'class':'bot-group'}); g.style.opacity=0;
+  if(documentMotion)g.appendChild(svgEl('rect',{x:-67,y:-69,width:134,height:138,rx:32,fill:'#f8fbff'}));
   g.appendChild(svgEl('circle',{cx:0,cy:0,r:58,fill:'none',stroke:accent,'stroke-width':2.8,opacity:.22,'class':'bot-aura'}));
   g.appendChild(svgEl('rect',{x:-36,y:-42,width:72,height:66,rx:18,fill:`url(#${gradId})`,stroke:'rgba(255,255,255,.24)','stroke-width':2.8,filter:'url(#glow-bot)'}));
   g.appendChild(svgEl('line',{x1:0,y1:-42,x2:0,y2:-58,stroke:'rgba(255,255,255,.55)','stroke-width':2.8,'stroke-linecap':'round'}));
@@ -848,12 +864,63 @@ hintL.appendChild(ring);
 // 클릭 영역
 const hit=svgEl('rect',{x:startP.x-startP.w/2,y:startP.y-startP.h/2,width:startP.w,height:startP.h,rx:startP.h/2,fill:'transparent','class':'start-hint'});
 hintL.appendChild(hit);
+// Keep the existing SVG bots and pipeline. Each column has a free vertical
+// lane. Cross columns only above the highest box, including during transitions.
+function playDocument(){
+  const phases=[[structureBot,'structure','구조분석봇',C_B],
+                [validateBot,'validate','검증봇',C_P],[judgeBot,'judge','판정봇',C_PU]];
+  const steps=phases.flatMap((phase,k)=>topo.map(id=>({phase,k,id})));
+  const dock=id=>[nodesById[id]._x0-70,nodesById[id]._cy];
+  const start=performance.now(), duration=MAX_PRESENTATION_SECONDS*1000;
+  let last=-1;
+  function enter({phase,k,id}){
+    const [bot,rail,label,color]=phase, n=nodesById[id], box=boxes[id];
+    phases.forEach(([b,r])=>{b.style.opacity=b===bot?1:0;
+      PNODE[r].rect.setAttribute('stroke',r===rail?color:C_NODE_STROKE)});
+    document.getElementById('pwf-'+k).classList.add('on');
+    box.g.style.opacity=1;box.rect.style.strokeDashoffset=0;
+    box.rect.style.strokeDasharray=DATA.summary_only.includes(id)?'5 4':'none';
+    box.rect.setAttribute('stroke',color);
+    Object.values(edgeEls).forEach(e=>{if(e.target===id){e.el.style.opacity=1;e.flow.classList.add('on')}});
+    st.textContent=label+' · '+n.label+' ('+(topo.indexOf(id)+1)+' / '+topo.length+')';
+    if(k===2){
+      const info=indEls[id];info.g.style.opacity=1;
+      for(const key of ['pass','hold','fail']){
+        const cell=info.els[key];cell.num.textContent=n[key+'_count'];
+        cell.num.setAttribute('fill',cell.color);cell.dot.setAttribute('fill',cell.color);
+      }
+    }
+  }
+  function frame(now){
+    if(finished)return;
+    const progress=Math.max(0,(now-start)/duration)*steps.length;
+    const i=Math.min(steps.length-1,Math.floor(progress));
+    while(last<i)enter(steps[++last]);
+    const [x,y]=dock(steps[i].id),[u,v]=dock(steps[Math.max(0,i-1)].id);
+    const f=Math.min(1,(progress-i)*1.65),mix=(a,b,t)=>a+(b-a)*t;
+    let px=x,py=mix(v,y,f);
+    if(u!==x){
+      px=mix(u,x,Math.max(0,Math.min(1,(f-.32)/.36)));
+      py=f<.32?mix(v,62,f/.32):f>.68?mix(62,y,(f-.68)/.32):62;
+    }
+    steps[i].phase[0].setAttribute('transform','translate('+px+' '+py+') scale(.82)');
+    if(progress>=steps.length){
+      PNODE.end.rect.setAttribute('stroke',C_P);
+      PNODE.end.rect.setAttribute('fill','#dcfce7');
+      finishPresentation();return
+    }
+    requestAnimationFrame(frame);
+  }
+  finishTimer=setTimeout(finishPresentation,duration+1500);
+  requestAnimationFrame(frame);
+}
 function begin(){
   if(running)return;
   if(finished){location.reload();return;}
   running=true;
   presentationStarted=performance.now();
   hintL.style.display='none';
+  if(documentMotion){playDocument();return;}
   // CDN unavailable/offline: show the actual final graph without animation.
   if(typeof gsap==='undefined'){finishPresentation();return;}
   try{

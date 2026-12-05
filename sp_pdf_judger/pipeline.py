@@ -15,6 +15,7 @@ import fitz
 from .config import FAIL_LABEL, HOLD_LABEL, PASS_LABEL
 from .clova_transport import request_metrics
 from .domain_details import DomainDetailProfile, DomainDetailStore
+from .document_only import document_checks, missing_basis, restrict_unsubstantiated
 from .extractor import extract_records
 from .extraction_runtime import read_extraction_report, validate_extraction_report
 from .hierarchy import build_document_tree
@@ -1300,6 +1301,8 @@ class DocumentJudgePipeline:
                 dict(vars(record))
                 for record in records
             ]
+            from .sp_table_result_generalizer import align_source_matrices
+            align_source_matrices(record_dicts, pdf_path)
             expanded_record_dicts = expand_table_records_for_judgement(
                 record_dicts,
                 has_permit=self.permit_store.enabled,
@@ -1332,6 +1335,7 @@ class DocumentJudgePipeline:
         unit_normalizations = []
         priority_general_applied: list[dict] = []
         grouped_metadata: dict = {"test_evaluation_mode": "primary_only" if primary_tests_only else "standard"}
+        sp_only = not self.permit_resolution.paths and self.permit_resolution.policy is None
         deterministic_first = _deterministic_first_enabled(self) and not primary_tests_only
         if deterministic_first:
             evaluations, result_normalizations, grouped_metadata = (
@@ -1362,10 +1366,20 @@ class DocumentJudgePipeline:
                 normalized, result_alias = normalize_record_result(
                     normalized, rule_book, rule_product
                 )
+                exact_label = (sp_only and "explicit_table_criterion" in (getattr(record, "source_types", None) or [])
+                               and not getattr(record, "ocr_suspect", False)
+                               and record.criteria in {"미검출", "불검출", "음성"}
+                               and record.result == record.criteria)
                 evaluation = (
                     self.judge_engine.judge_record_primary(normalized)
-                    if primary_tests_only else self.judge_engine.judge_record(normalized)
+                    if primary_tests_only or exact_label or (sp_only and missing_basis(record.criteria))
+                    else self.judge_engine.judge_record(normalized)
                 )
+                if exact_label and evaluation.final_status == HOLD_LABEL and not evaluation.lot_judgements:
+                    evaluation.final_status = PASS_LABEL
+                    evaluation.comparison_completed = True
+                    evaluation.source = "sp_table_exact"
+                    evaluation.reason = f"SP 표의 시험기준과 시험결과가 모두 ‘{record.result}’로 일치합니다. 허가서 대조는 별도입니다."
                 if result_alias:
                     result_normalizations.append(result_alias)
                     evaluation.reason = (evaluation.reason or "") + f"\nMD 결과 표기 사전: '{record.result}' → '{normalized.result}' ({result_alias['reason']})"
@@ -1427,6 +1441,8 @@ class DocumentJudgePipeline:
         finally:
             if callable(restore_policy_store):
                 restore_policy_store(policy_store_state)
+        if sp_only:
+            restrict_unsubstantiated(evaluations)
         test_guard_audit = apply_policy_test_guards(evaluations, policy_findings)
         # Attach comparison provenance after vetoes, so a failure cannot erase it.
         for evaluation in evaluations:
@@ -1445,6 +1461,8 @@ class DocumentJudgePipeline:
             policy_findings, rule_book, manufacturing_page_numbers)
         manufacturing_cards = manufacturing_policy_cards(policy_findings, rule_book, records=records)
         evaluations.extend(to_evaluations(policy_findings, rule_book, next_order_idx))
+        if sp_only:
+            evaluations.extend(document_checks(records, max((e.order_idx for e in evaluations), default=0) + 1))
         policy_audit = [asdict(f) for f in policy_findings]
         structural_meta = {"md_rules": [f for f in policy_audit if any(a.startswith("A.") for a in f["aliases"])]}
         numeric_meta = {"md_rules": [f for f in policy_audit if any(a.startswith("B.") for a in f["aliases"])]}
@@ -1487,6 +1505,7 @@ class DocumentJudgePipeline:
                     else self.llm_client.last_error
                 ),
                 "record_count": len(records),
+                "sp_only": sp_only,
                 "rule_fingerprint": rule_book.fingerprint,
                 "policy_audit": policy_audit,
                 "policy_test_guard_audit": test_guard_audit,

@@ -249,10 +249,11 @@ def resolve_submission_permits(
     *,
     product_mapping_id: str = "",
 ) -> ResolvedPermit:
-    """An explicitly linked permit replaces catalog defaults, never mixes with them."""
+    """Only submission-linked PDFs are evidence. Empty means SP-only review."""
     paths = tuple(dict.fromkeys(Path(p).resolve() for p in explicit_paths))
     if not paths:
-        return resolve_permits([], company, product, package_dir)
+        scope = dict(mode="sp-only-v1", company=company, product=product, mapping=product_mapping_id)
+        return ResolvedPermit(None, (), _fingerprint(scope, (), (), None, None), ())
     root = (Path(package_dir) if package_dir is not None else Path(__file__).parent).resolve()
     catalog_errors: list[str] = []
     path_errors: list[str] = []

@@ -27,6 +27,23 @@ def test_short_explanation_requires_recorded_mapping_and_pass():
         assert "기준을 충족합니다" not in _render_reason_box(ev)
 
 
+@pytest.mark.parametrize("source,expected", [
+    ("| 시험기간 | 시험결과", ""),
+    ("열1 | 시험기간 | 시험결과", "열1"),
+    ("| 다른 항목 | 시험결과", "열1"),
+])
+def test_empty_source_header_keeps_body_key_and_status(source, expected):
+    import re
+    from sp_pdf_judger.ui_html import _render_lot_table
+
+    row = dict(display_columns=["열1", "시험기간", "시험결과"],
+               display_values={"열1": "A", "시험기간": "기간값", "시험결과": "결과값"},
+               status=PASS_LABEL)
+    markup = _render_lot_table(SimpleNamespace(result=source, lot_judgements=[row]))
+    assert re.findall(r"<th [^>]*>(.*?)</th>", markup) == [expected, "시험기간", "시험결과", "판정"]
+    assert all(value in markup for value in (">A</td>", "기간값", "결과값", "충족"))
+
+
 @pytest.mark.parametrize("status,key", [(PASS_LABEL, "passed"), (FAIL_LABEL, "failed"), (HOLD_LABEL, "held")])
 @pytest.mark.parametrize("reason", [
     "SP 기재 기준만 비교하면 충족입니다. 최종 판정에는 허가서 기준을 우선 적용합니다.",

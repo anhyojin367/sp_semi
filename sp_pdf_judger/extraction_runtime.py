@@ -11,7 +11,7 @@ from pathlib import Path
 from .permit_ocr import ocr_runtime_identity
 
 
-EXTRACTION_VERSION = "source-layout-v3-with-selective-ocr"
+EXTRACTION_VERSION = "source-layout-v5-result-order"
 PACKAGES = ("pdfplumber", "pdfminer.six", "camelot-py", "opencv-python-headless",
             "pymupdf", "pypdf", "pypdfium2", "numpy", "pandas", "pytesseract", "Pillow")
 

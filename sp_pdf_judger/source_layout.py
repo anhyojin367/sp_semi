@@ -38,6 +38,13 @@ def table_layout(table, matrix):
     return {"bbox": table.bbox, "xs": xs, "ys": ys, "cells": cells}
 
 
+def display_cell(value):
+    # Limit repairs to unambiguous whole labels. Preserve codes, units and names.
+    key = "".join(value.split())
+    return {"해당없음": "해당 없음", "혈장시험기관": "혈장시험기관",
+            "신청자": "신청자", "제품명": "제품명", "제조원": "제조원"}.get(key, value)
+
+
 def table_html(layout):
     cells = {(cell["row"], cell["col"]): cell for cell in layout["cells"]}
     covered = set()
@@ -50,7 +57,7 @@ def table_html(layout):
             cell = cells.get((r, c), {})
             h, w = cell.get("rowspan", 1), cell.get("colspan", 1)
             covered.update((i, j) for i in range(r, r+h) for j in range(c, c+w))
-            value = escape(cell.get("text", "")).replace("\n", "<br>")
+            value = escape(display_cell(cell.get("text", ""))).replace("\n", "<br>")
             row.append(f'<td rowspan="{h}" colspan="{w}">{value}</td>')
         rows.append("<tr>" + "".join(row) + "</tr>")
     return '<table border="1" style="border-collapse:collapse">' + "".join(rows) + "</table>"
@@ -121,7 +128,7 @@ def information_html(text, tables=()):
         if len(matches) == 1:
             parts.append(matches[0])
         else:
-            rows = "".join("<tr>" + "".join("<td>" + escape(cell) + "</td>" for cell in row)
+            rows = "".join("<tr>" + "".join("<td>" + escape(display_cell(cell)) + "</td>" for cell in row)
                            + "</tr>" for row in matrix)
             parts.append(_grid('<table style="border-collapse:collapse">' + rows + '</table>'))
     return "".join(parts)

@@ -655,6 +655,10 @@ def clean_result_text(text: Optional[str]) -> Optional[str]:
     t = strip_line_leaders(text)
     if not t:
         return None
+    # A Korean suffix can be read first when PDF text runs have different baselines.
+    # Only repair a standalone operator followed by a single measured quantity.
+    t = re.sub(r"^(미만|이하|이상|초과)[ \t]*\n\s*(\d[\d,.]*(?:\s*[a-zA-Zµμ㎍℃°%/³²]+)?)\s*$",
+               r"\2 \1", t)
     lines = []
     in_signature_section = False
     for line in t.splitlines():

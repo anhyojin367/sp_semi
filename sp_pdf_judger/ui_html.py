@@ -692,6 +692,24 @@ def _kv_line(label: str, value: str | None, status: str | None = None) -> str:
     """
 
 
+def _source_header_labels(columns, result):
+    # Keep generated keys for row lookups. Hide them only where the source
+    # header confirms an empty cell, including in previously saved reviews.
+    if not any(name == f"열{i}" for i, name in enumerate(columns, 1)):
+        return columns
+    for line in (result or "").splitlines():
+        if "|" not in line:
+            continue
+        cells = [cell.strip() for cell in line.split("|")]
+        if len(cells) != len(columns):
+            continue
+        if all(("".join(cell.split()) == "".join(name.split()) if cell else name == f"열{i}")
+               for i, (cell, name) in enumerate(zip(cells, columns), 1)):
+            return [name if cell else "" for cell, name in zip(cells, columns)]
+        break
+    return columns
+
+
 def _render_lot_table(ev) -> str:
     rows = getattr(ev, "lot_judgements", None) or []
 
@@ -708,7 +726,7 @@ def _render_lot_table(ev) -> str:
     if display_columns:
         header = "".join(
             f'<th style="border:1px solid #dbe3ea;padding:12px 14px;text-align:left;background:#f8fafc;font-size:17px;">{html_escape(col)}</th>'
-            for col in display_columns
+            for col in _source_header_labels(display_columns, getattr(ev, "result", None))
         )
         header += '<th style="border:1px solid #dbe3ea;padding:12px 14px;text-align:center;background:#f8fafc;font-size:17px;">판정</th>'
 
@@ -974,6 +992,16 @@ def _render_content_leaf(node: TreeNode, depth_px: int, layouts=None) -> str:
     start = getattr(record, "page_start", None) or node.page_start or 0
     end = getattr(record, "page_end", None) or node.page_end or start
     tables = [table for page in range(start, end + 1) for table in (layouts or {}).get(page, [])]
+    original = ""
+    if "linked_source_table" in (getattr(record, "source_types", None) or []):
+        original = (layouts or {}).get(("original", start), "")
+    if "table_parse_warning" in (getattr(record, "source_types", None) or []):
+        content = "표 구조 확인 필요 · 아래는 해당 페이지의 표입니다. 자동 판정에서 제외된 항목은 원문과 대조해 주세요."
+        original = "".join(
+            f"<strong>PDF {page}쪽 전체 표</strong>"
+            + "".join(markup for _, markup in (layouts or {}).get(page, []))
+            + (layouts or {}).get(("original", page), "")
+            for page in range(start, end + 1))
     section_anchor_html = _render_section_number_anchor(_node_section_number(node))
     anchor_html = _render_mfg_stage_anchors_for_node(node)
     primary_anchor = _primary_mfg_stage_anchor_id_for_node(node)
@@ -989,6 +1017,7 @@ def _render_content_leaf(node: TreeNode, depth_px: int, layouts=None) -> str:
       </div>
       <div style="padding:8px 16px 16px 16px;">
         <div style="white-space:pre-wrap;line-height:1.8;color:#111827;">{information_html(content, tables)}</div>
+        {original}
       </div>
     </div>
     """
@@ -1396,13 +1425,13 @@ def render_manufacturing_summary_card(result: ProcessingResult) -> str:
         box-shadow:0 10px 26px rgba(15,23,42,0.06);
         font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Malgun Gothic',sans-serif;
       }}
-      .mfg-date-head {{ display:flex;align-items:flex-start;justify-content:space-between;gap:20px; }}
+      .mfg-date-head {{ display:flex;flex-wrap:wrap;overflow-wrap:anywhere;align-items:flex-start;justify-content:space-between;gap:20px; }}
       .mfg-date-title {{ font-size:28px;font-weight:950;color:#111827;line-height:1.25; }}
       .mfg-date-sub {{ margin-top:9px;font-size:17px;font-weight:800;color:#64748b; }}
       .mfg-date-badge {{ flex:0 0 auto;display:inline-flex;align-items:center;gap:10px;padding:10px 15px;border-radius:999px;background:#f8fafc;border:1px solid #e2e8f0;font-size:17px;font-weight:950;color:#111827; }}
       .mfg-date-dot {{ width:13px;height:13px;border-radius:999px;background:{color}; }}
       .mfg-date-conclusion {{ margin-top:18px;padding:17px 19px;border-radius:16px;background:#f8fafc;border:1px solid #e5e7eb;color:#111827;font-size:19px;font-weight:850;line-height:1.7; }}
-      .mfg-flow-grid {{ margin-top:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:12px; }}
+      .mfg-flow-grid {{ margin-top:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:12px; }}
       .mfg-flow-box {{ padding:14px 16px;border-radius:14px;background:#f8fbff;border:1px solid #dbeafe;color:#172554;font-size:17px;font-weight:800;line-height:1.65; }}
       .mfg-date-details {{ margin:14px 0 0;padding:0;display:grid;gap:10px;list-style:none; }}
       .mfg-date-details li {{ padding:12px 14px;border-radius:12px;background:#ffffff;border:1px solid #edf2f7;color:#334155;font-size:17px;line-height:1.6; }}
@@ -1410,12 +1439,12 @@ def render_manufacturing_summary_card(result: ProcessingResult) -> str:
     <section class="mfg-date-card">
       <div class="mfg-date-head">
         <div>
-          <div class="mfg-date-title">정합성 검증-선행 검증</div>
+          <div class="mfg-date-title">제조요약도 일자 순서 검증</div>
           {f'<div class="mfg-date-sub">{html_escape(page_text)}</div>' if page_text else ''}
         </div>
         <div class="mfg-date-badge">
           <span class="mfg-date-dot"></span>
-          <span>{html_escape(status or "미판정")}</span>
+          <span>일자 순서 · {html_escape(status or "미판정")}</span>
         </div>
       </div>
       <div class="mfg-date-conclusion">{html_escape(lead_line)}</div>
@@ -1515,10 +1544,23 @@ def render_result_html(result: ProcessingResult) -> str:
         existing_section_numbers = _collect_tree_section_numbers(judgement_nodes)
         pages = set()
         for record in getattr(result, "extracted_records", []) or []:
-            if record.record_type == "content" and "|" in (record.content or ""):
+            if record.record_type == "content" and ("|" in (record.content or "") or
+                    "table_parse_warning" in (getattr(record, "source_types", None) or [])):
                 start = record.page_start or 0
                 pages.update(range(start, (record.page_end or start) + 1))
         layouts = page_tables(getattr(result, "pdf_path", None), pages)
+        for record in getattr(result, "extracted_records", []) or []:
+            if not {"table_parse_warning", "linked_source_table"}.intersection(getattr(record, "source_types", None) or []):
+                continue
+            for page in range(record.page_start, (record.page_end or record.page_start) + 1):
+                if ("original", page) in layouts:
+                    continue
+                image = _render_result_pdf_page(Path(result.pdf_path), page)
+                if image and image.exists():
+                    layouts[("original", page)] = (
+                        f'<details><summary>원문 보기 · PDF {page}쪽</summary>'
+                        f'<img style="max-width:100%" alt="PDF {page}쪽 원문" src="data:image/png;base64,{_image_file_to_base64(image)}"></details>'
+                    )
 
         body = "".join(
             _render_section(

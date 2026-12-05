@@ -38,7 +38,8 @@ def clean_cell(value: Any) -> str:
     text = text.replace("↵", "\n")
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip(" \n\t|")
+    text = text.strip(" \n\t|")
+    return "해당 없음" if re.fullmatch(r"해\s*당\s*없\s*음", text) else text
 
 
 def compact_text(value: Any) -> str:
@@ -828,7 +829,7 @@ def _expanded_table_row_is_plausible(
             method = values[idx]
             break
 
-    if method and compact_text(method) == result_key:
+    if method and compact_text(method) == result_key and result_key != "해당없음":
         return False
 
     if _is_method_like(result) and result_idx != test_idx:
@@ -885,6 +886,10 @@ def expand_table_record_to_test_records(
     if result_idx is None or test_idx is None:
         return [record]
 
+    criterion_cols = [i for i, col in enumerate(columns)
+                      if compact_text(col) in {"시험기준", "기준", "기준규격", "시험규격"}]
+    if len(criterion_cols) > 1:
+        return [_table_parse_warning_record(record, "기준 열이 여러 개입니다. 원문에서 적용 기준을 확인해 주세요.")]
     expanded: list[dict[str, Any]] = []
     base_order = record.get("order_idx") or record.get("order_index") or 0
     try:
@@ -934,7 +939,9 @@ def expand_table_record_to_test_records(
                 if idx < len(values) and values[idx]:
                     remarks.append(f"{col}: {values[idx]}")
 
-        criteria = infer_criteria_for_table_test(
+        # Use the criterion in the same row, including after transposition.
+        # Never infer a requirement from the observed result for a blank criterion cell.
+        criteria = (values[criterion_cols[0]] or "기준 미기재") if criterion_cols else infer_criteria_for_table_test(
             parent_record=record,
             test_name=test_name,
             result=result,
@@ -981,11 +988,53 @@ def expand_table_record_to_test_records(
         new_record["order_idx"] = base_order_num + (row_index / 10000.0)
         new_record["order_index"] = base_order_num + (row_index / 10000.0)
         new_record["source_types"] = list(set((record.get("source_types") or []) + ["expanded_from_table_block"]))
+        if criterion_cols:
+            new_record["source_types"].append("explicit_table_criterion")
         new_record["result_table"] = None
         new_record["tables"] = []
         expanded.append(new_record)
 
     return expanded or [record]
+
+
+def align_source_matrices(records, pdf_path):
+    """Use PDF cell boundaries only when headers, row labels and results identify one table."""
+    from .source_layout import page_tables
+    candidates = []
+    for record in records:
+        if not record.get("tables") and not record.get("result_table"):
+            continue
+        table = extract_table_from_record(record)
+        if not table or table.kind != "multi_test_result_table" or not table.rows:
+            continue
+        if record.get("page_start") and record.get("page_end") in (None, record["page_start"]):
+            rows = table.rows if _looks_like_generic_table_columns(table.columns) else [table.columns, *table.rows]
+            candidates.append((record, rows))
+    layouts = page_tables(pdf_path, {r["page_start"] for r, _ in candidates})
+
+    def identity(rows):
+        if not rows or any(not row or len(row) != len(rows[0]) for row in rows):
+            return None
+        cells = [list(map(compact_text, row)) for row in rows]
+        if "시험결과" in cells[0]:
+            cells = list(map(list, zip(*cells)))
+        if cells[0][0] in {"항목", "구분"}:
+            cells[0][0] = ""
+        labels = tuple(row[0] for row in cells)
+        if labels.count("시험결과") != 1 or len(set(labels)) != len(labels):
+            return None
+        evidence = tuple(tuple(row) for row in cells if row[0] in
+                         {"시험결과", "시험기준", "기준", "기준규격", "시험규격"})
+        return labels, tuple(cells[0]), evidence
+
+    for record, rows in candidates:
+        key = identity(rows)
+        matches = [m for m, _ in layouts.get(record["page_start"], []) if key and identity(m) == key]
+        if len(matches) != 1:
+            continue
+        matrix = matches[0]
+        record["_display_matrix"] = matrix
+        record["result_table"] = {"columns": matrix[0], "rows": matrix[1:], "source": "pdf_cells"}
 
 
 def expand_table_records_for_judgement(
@@ -1024,7 +1073,15 @@ def expand_table_records_for_judgement(
             output.append(record)
             continue
 
-        if keep_original_table_record:
+        if record.get("_display_matrix") and any("expanded_from_table_block" in (x.get("source_types") or []) for x in expanded):
+            matrix = record["_display_matrix"]
+            text = "\n".join(" | ".join(" ".join(clean_cell(cell).split()) for cell in row) for row in matrix)
+            original = deepcopy(record)
+            original.update(record_type="content", source_types=["linked_source_table"], content_label="원문 표", content=text,
+                            raw_text=text, normalized_text=text, test_name=None, criteria=None,
+                            result=None, method=None, tables=[], result_table=None)
+            output.append(original)
+        elif keep_original_table_record:
             original = deepcopy(record)
             original["record_type"] = original.get("record_type") or "content"
             output.append(original)

@@ -643,3 +643,34 @@ def simulation_structure_notice(graph_json: str) -> str | None:
         return (reasons[evidence["reason"]] + " CSV 단계명으로 추정한 연결선을 표시합니다. "
                 "실제 PDF의 공정 순서를 확인한 결과가 아닙니다. 판정 숫자는 현재 문서의 판정 요약을 사용합니다.")
     return "공정도 연결선의 출처를 확인할 수 없습니다. 실제 PDF 공정 순서로 해석하지 마세요."
+
+
+def submission_graph_json(product, result, summary_path):
+    """Use the reviewed PDF's own nodes and arrows. Keep aggregate checks disconnected."""
+    names, arrows = [], []
+    for record in getattr(result, "extracted_records", ()) or ():
+        diagram = getattr(record, "diagram_data", None) or {}
+        nodes = diagram.get("nodes") or []
+        ids = {n["node_id"]: n["name"] for n in nodes}
+        if len(ids) != len(nodes):
+            raise ValueError("제조요약도에 중복된 항목 번호가 있습니다.")
+        names.extend(ids.values())
+        for edge in diagram.get("edges", []):
+            if edge.get("from") not in ids or edge.get("to") not in ids:
+                raise ValueError("제조요약도의 연결 대상이 누락됐습니다.")
+            arrows.append((ids[edge["from"]], ids[edge["to"]]))
+    if not names:
+        return None
+    counts = _read_summary_counts(Path(summary_path))
+    known = {_normalize(name) for name in names}
+    extra = [name for name in counts if _normalize(name) not in known]
+    graph = build_graph_from_flowchart(product, names + extra, arrows, counts)
+    # Summary-only labels must not be mistaken for upstream manufacturing nodes.
+    separate = [n.id for n in graph.nodes if n.label in extra]
+    if separate:
+        layers = [[i for i in layer if i not in separate] for layer in graph.layers]
+        graph.layers = [layer for layer in layers if layer] + [separate]
+    data = json.loads(simulation_graph_to_json(graph, counts))
+    data["document_animation"] = True
+    data["summary_only"] = separate
+    return json.dumps(data, ensure_ascii=False)

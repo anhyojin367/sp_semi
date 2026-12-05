@@ -41,13 +41,11 @@ SYNC_INTERVAL_SECONDS = int(os.getenv("SP_GMAIL_SYNC_SECONDS", "120"))
 DEFAULT_SUBJECT_KEYWORD = "[식약처]"
 ALL_PRODUCT_LABEL = "전체 제품"
 TARGET_REFERENCE_VERSION = "4.0"
-INBOX_DOCUMENT_LIST_HEIGHT = 610
-REFERENCE_DOCUMENT_LIST_HEIGHT = 455
 DEFAULT_GMAIL_SINCE = date(2026, 1, 1)
 GMAIL_CONFIRMATION_VERSION = "manual-gmail-confirm-20260602-v2"
 JUDGEMENT_STATUS_DIR = Path(__file__).resolve().parent / ".sp_judgement_status"
 JUDGEMENT_STATUS_INDEX = JUDGEMENT_STATUS_DIR / "status_index.json"
-APP_CACHE_VERSION = "sp-ui-cache-v112-readable-evidence"
+APP_CACHE_VERSION = "sp-ui-cache-v116-limit-display"
 JUDGEMENT_STATUS_CACHE_VERSION = JUDGEMENT_CACHE_VERSION
 
 
@@ -554,6 +552,11 @@ def main() -> None:
     gate = _version_gate(selected_doc, refs)
 
     if view == "judge_final":
+        st.markdown("""<style>
+        .block-container:has(iframe[height="860"]) {height:auto!important;max-height:none!important;overflow:visible!important}
+        iframe[height="860"] {height:max(320px,calc(100dvh - 175px))!important;display:block;width:100%}
+        [data-testid="stMain"]:has(iframe[height="860"]) {overflow-y:auto!important}
+        </style>""", unsafe_allow_html=True)
         _render_topbar(show_gmail=False)
 
         query_pdf = ""
@@ -620,11 +623,11 @@ def main() -> None:
     left, right = st.columns([0.92, 1.55], gap="large")
 
     with left:
-        with st.container(border=True):
+        with st.container(border=True, key='inbox_panel'):
             _render_inbox_panel(documents, selected_doc)
 
     with right:
-        with st.container(border=True):
+        with st.container(border=True, key='reference_panel'):
             _render_reference_panel(selected_doc, refs, gate)
 
     _maybe_poll_gmail()
@@ -665,10 +668,6 @@ def _render_inline_simulation(product: str, pdf_path: Path | None = None) -> flo
     """MFDS 라이브러리 섹터 안에서 검수 시뮬레이션을 렌더링한다."""
     csv_dir = _find_simulation_csv_dir(product)
 
-    if csv_dir is None:
-        st.warning("이 제품의 제조요약도 CSV 데이터를 찾을 수 없습니다.")
-        return 0.0
-
     if pdf_path is None:
         st.warning("시뮬레이션에 사용할 제출 SP PDF를 찾지 못했습니다.")
         return 0.0
@@ -708,11 +707,12 @@ def _render_inline_simulation(product: str, pdf_path: Path | None = None) -> flo
         st.error(f"검수 모듈 실행에 필요한 패키지가 없습니다: {exc.name}")
         return 0.0
 
-    artifacts = _cached_simulation_artifacts_for_doc(
+    # CSV-only cache entries lack the evidence needed for the document replay.
+    artifacts = None if csv_dir is None else _cached_simulation_artifacts_for_doc(
         selected_doc_for_judge,
         pdf_path=pdf_path,
         permit_paths=permit_paths,
-        csv_dir=Path(csv_dir),
+        csv_dir=csv_dir,
     )
 
     # 카운트 단일 출처 원칙:
@@ -725,7 +725,7 @@ def _render_inline_simulation(product: str, pdf_path: Path | None = None) -> flo
             job = bridge["get_judgement_job"](
                 pdf_path=pdf_path,
                 permit_paths=permit_paths,
-                original_csv_dir=Path(csv_dir),
+                original_csv_dir=csv_dir,
                 company=str(getattr(selected_doc_for_judge, "company", "") or ""),
                 product=str(getattr(selected_doc_for_judge, "product", "") or ""),
                 product_mapping_id=str(
@@ -748,18 +748,24 @@ def _render_inline_simulation(product: str, pdf_path: Path | None = None) -> flo
         st.error("현재 문서의 판정 요약이 없어 검수를 중단했습니다. 이전 결과로 대체하지 않습니다.")
         return 0.0
 
-    runtime_csv_dir = Path(artifacts.get("runtime_csv_dir")) if artifacts and artifacts.get("runtime_csv_dir") else Path(csv_dir)
-
-    # 판정 완료 후 생성된 summary_after.csv를 단일 출처로 사용한다.
     summary_after_path = Path(artifacts["summary_after_path"])
     try:
-        graph_job = get_simulation_job(
-            runtime_csv_dir, pdf_path, summary_after_path, version=APP_CACHE_VERSION,
-        )
-        if not graph_job.future.done():
-            _render_pending_simulation(graph_job)
-            return -1.0
-        graph_json, product_name = graph_job.future.result()
+        if csv_dir is None:
+            from sp_flowchart_data import submission_graph_json
+            product_name = product
+            graph_json = submission_graph_json(product, artifacts.get("after_result"), summary_after_path)
+            if not graph_json:
+                st.info("이 문서에서 연결 가능한 제조요약도를 찾지 못했습니다. 최종 판정에서 원문을 확인해 주세요.")
+                return 1.0
+        else:
+            runtime_csv_dir = Path(artifacts.get("runtime_csv_dir") or csv_dir)
+            graph_job = get_simulation_job(
+                runtime_csv_dir, pdf_path, summary_after_path, version=APP_CACHE_VERSION,
+            )
+            if not graph_job.future.done():
+                _render_pending_simulation(graph_job)
+                return -1.0
+            graph_json, product_name = graph_job.future.result()
     except Exception as exc:
         st.error(f"제조요약도 데이터를 읽을 수 없습니다: {exc}. 목록에서 검수 진행을 다시 눌러 주세요.")
         return 0.0
@@ -777,6 +783,17 @@ def _render_inline_simulation(product: str, pdf_path: Path | None = None) -> flo
         permit_enabled=has_permit_pdf,
     )
 
+    st.markdown("""<style>
+        /* Streamlit also renders bordered blocks without the legacy wrapper. */
+        body:has(.simulation-title-row) [data-testid="stElementContainer"]:has(> iframe[data-testid="stIFrame"]) {
+            height:auto !important;
+        }
+        body:has(.simulation-title-row) iframe[data-testid="stIFrame"] {
+            display:block;
+            width:100% !important;
+            height:max(390px, calc(100dvh - 320px)) !important;
+        }
+    </style>""", unsafe_allow_html=True)
     components.html(html, height=SIMULATION_HEIGHT, scrolling=True)
     return _simulation_finish_delay_seconds(final_graph_json, has_permit_pdf)
 
@@ -786,7 +803,7 @@ def _cached_simulation_artifacts_for_doc(
     *,
     pdf_path: Path,
     permit_paths: list[Path],
-    csv_dir: Path,
+    csv_dir: Path | None,
 ) -> dict | None:
     if doc is None:
         return None
@@ -892,8 +909,8 @@ def _find_simulation_csv_dir(product: str) -> Path | None:
         if scored:
             return max(scored, key=lambda item: item[0])[1]
 
-    # 매칭 실패 시에도 기존 동작은 유지하되, 정렬된 첫 번째 폴더를 사용해 재현성을 높인다.
-    return csv_dirs[0]
+    # Never display another product's diagram.
+    return None
 
 
 def _maybe_poll_gmail() -> None:
@@ -2176,7 +2193,7 @@ def _version_gate(doc: InboxDocument | None, refs: list[ReferenceDocument]) -> d
     matching_refs = [ref for ref in refs if ref.company == doc.company and ref.product == doc.product]
     if not matching_refs:
         return {"ok": False, "matched": None, "status_label": "제품명 확인 필요",
-                "reason": "제출 제품명과 일치하는 기준 SP가 없습니다. 제품명 원문을 유지하며, 연결된 허가서로 검수를 진행해 제품명 불일치를 확인할 수 있습니다. 버전 불일치로 단정하지 않습니다."}
+                "reason": "일치하는 기준 SP가 없어 버전 대조를 보류합니다. 제출 문서로 확인할 수 있는 항목은 계속 검수합니다."}
     if not doc.version:
         return {
             "ok": False,
@@ -2270,7 +2287,7 @@ def _render_inbox_panel(documents: list[InboxDocument], selected_doc: InboxDocum
         )
         return
 
-    with st.container(height=INBOX_DOCUMENT_LIST_HEIGHT, border=False):
+    with st.container(key="inbox_list"):
         for idx, doc in enumerate(documents):
             selected = bool(selected_doc and doc.path == selected_doc.path)
             refs = _references_for_document(doc)
@@ -2999,31 +3016,35 @@ def _render_reference_panel(
         st.markdown("</div>", unsafe_allow_html=True)
         return
 
-    filter_state = _render_reference_filter_controls(selected_doc)
-    display_refs = _filter_reference_documents(filter_state)
-    gate_context = _is_gate_filter_context(selected_doc, filter_state)
+    with st.container(key='reference_body'):
+        filter_state = _render_reference_filter_controls(selected_doc)
+        display_refs = _filter_reference_documents(filter_state)
+        gate_context = _is_gate_filter_context(selected_doc, filter_state)
 
-    if selected_doc is None or gate_context or _can_review_with_linked_permit(selected_doc, gate):
-        _render_gate_message(gate, selected_doc)
-    else:
-        _render_reference_browse_notice(selected_doc, filter_state)
+        sp_only = selected_doc is not None and not getattr(selected_doc, "permit_files", ())
+        can_continue = selected_doc is not None and (sp_only or gate_context or _can_review_with_linked_permit(selected_doc, gate))
+        if selected_doc is None or can_continue:
+            _render_gate_message(gate, selected_doc)
+            if sp_only:
+                st.info("SP 단독 검수 · 제출 문서의 제조정보, 일자, 수량, 시험기준과 결과를 확인합니다. 허가서가 필요한 대조는 보류합니다.")
+        else:
+            _render_reference_browse_notice(selected_doc, filter_state)
 
-    with st.container(height=REFERENCE_DOCUMENT_LIST_HEIGHT, border=False):
-        if not display_refs:
-            st.markdown(
-                """
-                <div class="empty-card">
-                  <b>조회 조건에 맞는 기준 SP 문서가 없습니다.</b>
-                  <span>회사명 또는 제품명을 다른 조건으로 선택해보세요.</span>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        for ref in display_refs:
-            _render_reference_card(ref, selected_doc, gate)
+        with st.container(key="reference_list"):
+            if not display_refs:
+                st.markdown(
+                    """
+                    <div class="empty-card">
+                      <b>조회 조건에 맞는 기준 SP 문서가 없습니다.</b>
+                      <span>회사명 또는 제품명을 다른 조건으로 선택해보세요.</span>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+            for ref in display_refs:
+                _render_reference_card(ref, selected_doc, gate)
 
     st.markdown('<div class="action-bar">', unsafe_allow_html=True)
-    can_continue = selected_doc is not None and (gate_context or _can_review_with_linked_permit(selected_doc, gate))
     if st.button("검수 진행", type="primary", use_container_width=True, disabled=not can_continue):
         if selected_doc is None:
             st.warning("검수할 제출 SP 문서를 먼저 선택해야 합니다.")
@@ -3300,57 +3321,60 @@ def _escape(value: object) -> str:
 
 def _inject_styles(fit_first_page: bool = True) -> None:
     first_page_fit_css = """
-        /* 첫 화면 1-page fit: 브라우저/Streamlit 전체 페이지 스크롤 제거 */
-        html, body, [data-testid="stAppViewContainer"] {
-            height: 100vh !important;
-            min-height: 100vh !important;
-            overflow: hidden !important;
+        /* Reserve the actual header and action heights. Only lists grow. */
+        .block-container:has(.st-key-inbox_panel) {
+            padding: 0 .95rem 1rem !important;
+            max-height: none !important;
+            overflow: visible !important;
         }
-        [data-testid="stAppViewContainer"] > .main,
-        section.main {
-            height: 100vh !important;
-            overflow: hidden !important;
+        @media (min-width: 769px) and (min-height: 420px) {
+            .block-container:has(.st-key-inbox_panel) {
+                height: 100dvh !important;
+                box-sizing: border-box;
+            }
+            .block-container > [data-testid="stVerticalBlock"]:has(.st-key-inbox_panel) {
+                height: 100% !important;
+                min-height: 0;
+            }
+            /* Follow only the two mailbox columns, leaving nested card controls alone. */
+            .block-container :is([data-testid="stLayoutWrapper"], [data-testid="stHorizontalBlock"], [data-testid="stColumn"], [data-testid="stVerticalBlock"]):has(.st-key-inbox_panel, .st-key-reference_panel),
+            :is(.st-key-inbox_panel, .st-key-reference_panel),
+            [data-testid="stLayoutWrapper"]:has(> :is(.st-key-inbox_list, .st-key-reference_body, .st-key-reference_list)),
+            :is(.st-key-inbox_list, .st-key-reference_body, .st-key-reference_list) {
+                min-height: 0 !important;
+                height: 100% !important;
+                box-sizing: border-box;
+            }
+            [data-testid="stLayoutWrapper"]:has(.st-key-inbox_panel, .st-key-reference_panel, .st-key-reference_body, .st-key-inbox_list, .st-key-reference_list) {
+                flex: 1 1 0 !important;
+                min-height: 0 !important;
+            }
+            :is(.st-key-inbox_list, .st-key-reference_body, .st-key-reference_list) {
+                overflow-y: auto !important;
+                padding-right: .25rem;
+                scroll-padding-block: .5rem;
+            }
+            .st-key-reference_panel > [data-testid="stElementContainer"] {
+                flex-shrink: 0;
+            }
+            .st-key-reference_body > [data-testid="stLayoutWrapper"]:has(.st-key-reference_list) {
+                min-height: 10rem !important;
+            }
         }
-        .main .block-container,
-        .block-container {
-            height: 100vh !important;
-            max-height: 100vh !important;
-            overflow: hidden !important;
-            padding: 0 .95rem 1.08rem !important;
-            position: relative !important;
+        /* Short windows scroll notices together with the cards, keeping the action visible. */
+        @media (min-width: 769px) and (max-height: 740px) {
+            .st-key-reference_body > [data-testid="stLayoutWrapper"]:has(.st-key-reference_list),
+            .st-key-reference_list {
+                flex: none !important;
+                height: auto !important;
+                overflow: visible !important;
+            }
         }
-
-        /* 화면 하단에도 상단처럼 구분 라인을 만들어 전체 UI가 박스 안에 들어온 것처럼 보이게 한다. */
-        .main .block-container::after,
-        .block-container::after {
-            content: "";
-            position: fixed;
-            left: .95rem;
-            right: .95rem;
-            bottom: .62rem;
-            height: 1px;
-            border-radius: 999px;
-            background: rgba(126, 137, 140, .58);
-            box-shadow:
-              0 -1px 0 rgba(255,255,255,.035),
-              0 -10px 26px rgba(0,0,0,.16);
-            pointer-events: none;
-            z-index: 2;
-        }
-
-        /* 첫 화면 좌/우 패널 높이 통일 */
-        div[data-testid="stVerticalBlockBorderWrapper"]:has(.inbox-panel-marker),
-        div[data-testid="stVerticalBlockBorderWrapper"]:has(.reference-panel-marker) {
-            height: calc(100vh - 124px) !important;
-            max-height: calc(100vh - 124px) !important;
-            overflow: hidden !important;
-            margin-bottom: .55rem !important;
-            border-bottom-color: rgba(126, 137, 140, .72) !important;
-        }
-        div[data-testid="stVerticalBlockBorderWrapper"]:has(.inbox-panel-marker) > div,
-        div[data-testid="stVerticalBlockBorderWrapper"]:has(.reference-panel-marker) > div {
-            height: 100% !important;
-            overflow: hidden !important;
+        @media (max-width: 768px), (max-height: 419px) {
+            .st-key-inbox_list, .st-key-reference_list {
+                max-height: 50dvh;
+                overflow-y: auto;
+            }
         }
 
         /* 검수 시뮬레이션은 단독 전체 폭/큰 화면으로 표시 */
@@ -3384,7 +3408,7 @@ def _inject_styles(fit_first_page: bool = True) -> None:
         }
         div[data-testid="stVerticalBlockBorderWrapper"]:has(.simulation-fullscreen-marker) iframe {
             width: 100% !important;
-            min-height: 1120px !important;
+            min-height: 390px !important; height: calc(100dvh - 300px) !important;
             border-radius: 16px !important;
         }
         .simulation-title-row {

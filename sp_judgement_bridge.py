@@ -56,6 +56,7 @@ from sp_pdf_judger.rule_regression import (
 from sp_pdf_judger.schemas import Summary
 from sp_pdf_judger.review_presentation import render_reason, render_review_context
 from sp_pdf_judger.ui_html import (
+    _render_result_pdf_page,
     _render_section1_pdf_pages,
     render_result_html,
     render_summary_card,
@@ -2548,7 +2549,9 @@ def render_final_judgement_page(
     """
     preview_image_path = getattr(result, "preview_image_path", None)
 
-    if preview_image_path:
+    if not preview_image_path or not Path(preview_image_path).is_file():
+        preview_image_path = _render_result_pdf_page(pdf_path, 1)
+    if preview_image_path and Path(preview_image_path).is_file():
         import base64
 
         preview_b64 = base64.b64encode(Path(preview_image_path).read_bytes()).decode("utf-8")
@@ -2561,7 +2564,7 @@ def render_final_judgement_page(
     permit_status_html = (
         f'<div class="final-permit-status applied">허가서 PDF 적용됨 · {html.escape(", ".join(path.name for path in permit_paths))}</div>'
         if permit_paths
-        else '<div class="final-permit-status missing">허가서 PDF 미적용</div>'
+        else '<div class="final-permit-status missing">SP 단독 검수 · 허가서 대조 보류<br>충족·불충족은 제출 문서에서 확인한 범위에만 적용됩니다. 허가서를 추가한 뒤 다시 검수해 주세요.</div>'
     )
 
     # 제조요약도 기준 CSV 다운로드 버튼과 내부 판정 호출 통계는 최종 판정 화면에 표시하지 않는다.
@@ -2729,7 +2732,15 @@ def render_final_judgement_page(
     if general_info_html:
         combined_parts.append(general_info_html)
 
-    if getattr(result, "manufacturing_summary_image_paths", None):
+    diagram_pages = getattr(result, "manufacturing_summary_page_numbers", None) or []
+    diagram_images = getattr(result, "manufacturing_summary_image_paths", None) or []
+    if diagram_pages and (not diagram_images or not Path(diagram_images[0]).is_file()):
+        from copy import copy
+        result = copy(result)
+        result.manufacturing_summary_image_paths = [
+            image for page in diagram_pages if (image := _render_result_pdf_page(pdf_path, page))
+        ]
+    if getattr(result, "manufacturing_summary_image_paths", None) or diagram_pages:
         combined_parts.append(
             """
             <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
@@ -2778,6 +2789,31 @@ def render_final_judgement_page(
     )
 
     combined_parts.append(render_result_html(result))
+    combined_parts.append("""
+    <style>html {scroll-padding-bottom:32px}body {padding-bottom:32px!important}
+    img {max-width:100%}</style>
+    <script>
+    (() => {
+      const frame=window.frameElement;
+      if(!frame)return;
+      const host=window.parent;
+      function fit(){
+        const top=Math.max(0,frame.getBoundingClientRect().top);
+        const h=Math.max(300,Math.floor((host.visualViewport?.height||host.innerHeight)-top-16));
+        frame.style.setProperty('height',h+'px','important');
+      }
+      const observer=new ResizeObserver(fit);
+      observer.observe(host.document.documentElement);
+      host.addEventListener('resize',fit);
+      host.visualViewport?.addEventListener('resize',fit);
+      window.addEventListener('pagehide',()=>{
+        observer.disconnect();
+        host.removeEventListener('resize',fit);
+        host.visualViewport?.removeEventListener('resize',fit);
+      },{once:true});
+      fit();
+    })();
+    </script>""")
 
     components.html(
         "\n".join(combined_parts),

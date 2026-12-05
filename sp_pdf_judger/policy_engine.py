@@ -402,6 +402,62 @@ def page_continuity(rule, ctx):
     return outcome(rule, [f"기재된 전체 페이지 수 {values[0][1]}와 실제 번호가 있는 {len(values)}페이지의 연속성이 일치하지 않습니다."] if invalid else [], evidence, len(values))
 
 
+def _numbered_stage_value(node, siblings, records, label):
+    """Join repeated diagram stages by batch ID, never by row position."""
+    match = re.fullmatch(r"(.+?)(\d+)", norm(node["name"]))
+    if not match or label not in {"제조번호", "제조량", "제조년월일", "제조수량"}:
+        return None
+    stage = match[1]
+    ids = [norm(n.get("fields", {}).get("제조번호")) for n in siblings
+           if re.fullmatch(re.escape(stage) + r"\d+", norm(n.get("name")))]
+    batch = norm(node.get("fields", {}).get("제조번호"))
+    if not batch or len(ids) < 2 or len(set(ids)) != len(ids) or "" in ids:
+        return None
+    candidates = []
+    for record in records:
+        if record.record_type != "content":
+            continue
+        titles = [norm(p.get("title")) for p in getattr(record, "section_path", []) if isinstance(p, dict)]
+        if not titles or next((t for t in reversed(titles) if t not in {"정보", "일반정보", "제조정보"}), "") != stage:
+            continue
+        lines = (record.content or "").splitlines()
+        for i, line in enumerate(lines):
+            header = [norm(c) for c in line.split("|")]
+            if header.count("제조번호") != 1 or header.count(label) != 1 or len(header) < 2:
+                continue
+            rows = []
+            for raw in lines[i+1:]:
+                if "|" not in raw:
+                    break
+                rows.append([c.strip() for c in raw.split("|")])
+            if not rows or any(len(row) != len(header) for row in rows):
+                continue
+            keys = [norm(row[header.index("제조번호")]) for row in rows]
+            if "" in keys or len(set(keys)) != len(keys):
+                continue
+            if batch in keys:
+                value = rows[keys.index(batch)][header.index(label)]
+                if value:
+                    candidates.append((record, value))
+            elif label == "제조번호" and len(keys) == len(ids):
+                extra = [row[header.index(label)] for key, row in zip(keys, rows) if key not in ids]
+                candidates.append((record, "해당 번호 없음 (표에만 있는 번호 " + ", ".join(extra) + ")"))
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _batch_values_equal(label, actual, expected):
+    if label == "제조년월일" and all(re.fullmatch(r"[0-9. /년월일-]+", s) for s in (actual, expected)):
+        if len(dates(actual)) == len(dates(expected)) == 1:
+            return dates(actual) == dates(expected)
+    if label in {"제조량", "제조수량"}:
+        pattern = r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*([^\d\s.,]+)"
+        left, right = (re.fullmatch(pattern, s.strip()) for s in (actual, expected))
+        if left and right:
+            return (left[2] == right[2] and
+                    Decimal(left[1].replace(",", "")) == Decimal(right[1].replace(",", "")))
+    return norm(actual) == norm(expected)
+
+
 def diagram_consistency(rule, ctx):
     violations, evidence, checked = [], [], 0
     checks, missing = [], []
@@ -415,10 +471,14 @@ def diagram_consistency(rule, ctx):
                 continue
             aliases = rule.params.get("stage_aliases", {}).get(node["name"], [node["name"]])
             found = False
+            linked = _numbered_stage_value(node, r.diagram_data["nodes"], ctx.records, label)
             for other in ctx.records:
-                if other.record_type != "content" or not any(norm(a) in norm(context_text(other)) for a in aliases):
+                if linked and other is linked[0]:
+                    actual = linked[1]
+                elif other.record_type == "content" and any(norm(a) in norm(context_text(other)) for a in aliases):
+                    actual = field_value(other, label) or field_value(other, "총 " + label)
+                else:
                     continue
-                actual = field_value(other, label) or field_value(other, "총 " + label)
                 if not actual:
                     continue
                 found = True
@@ -426,6 +486,9 @@ def diagram_consistency(rule, ctx):
                 evidence.extend([ctx.evidence(r), ctx.evidence(other)])
                 ok = norm(actual) == norm(expected)
                 reason = f"{node['name']} {label}: 제조요약도 {expected}, 본문 {actual}"
+                if linked and other is linked[0]:
+                    ok = _batch_values_equal(label, actual, expected)
+                    reason += f" (PDF {r.page_start}쪽 ↔ {other.page_start}쪽)"
                 checks.append({"stage_name": node["name"], "kind": "field", "field_name": label,
                     "summary_value": expected, "document_value": actual, "status": "합격" if ok else "불합격",
                     "reason": reason, "source_label": rule.id + " · " + other.section_title,
@@ -440,7 +503,7 @@ def diagram_consistency(rule, ctx):
                     "source_label": rule.id, "page_number": r.page_start})
     if missing and not violations:
         return finding(rule, "HOLD", " / ".join(missing), evidence, manufacturing_checks=checks)
-    return outcome(rule, violations, evidence, checked, manufacturing_checks=checks)
+    return outcome(rule, violations, evidence, checked, missing=missing, manufacturing_checks=checks)
 
 
 def required_tests(rule, ctx):
@@ -707,7 +770,7 @@ def precision(rule, ctx):
             for result in matching:
                 digits = len(result["number"].split(".")[1]) if "." in result["number"] else 0
                 checked += 1
-                if digits != next(iter(expected)):
+                if digits < next(iter(expected)):
                     errors.append(f"{r.section_title} {r.test_name}: 결과 {result['number']}의 소수점 {digits}자리, 기준 {next(iter(expected))}자리")
     return outcome(rule, errors, evidence, checked, missing=missing)
 
@@ -1069,8 +1132,9 @@ def evaluate_policies(ctx, book=None):
             # proven failing records, never apply a group failure to every test.
             # Zero comparisons can be N/A at the row level, so do not propagate
             # their generic HOLD. Duration/labelled checks emit explicit guards.
+            # Decimal reporting is audited separately and cannot override the measured value.
             if result.status == "FAIL" and rule.operation in {
-                "precision", "unit_consistency", "numeric_compare", "minimum_count", "permit_test"
+                "unit_consistency", "numeric_compare", "minimum_count", "permit_test"
             }:
                 from copy import copy
                 guards = []

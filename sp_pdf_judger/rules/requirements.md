@@ -27,7 +27,7 @@ requirements:
   - {id: B.1, instruction: 허가사항 기준이 있으면 우선 사용하고 없으면 자사 시험기준 사용, rule_ids: [R07, R08, R19], components: [policy_criteria, JudgeEngine], coverage: active, scope: 기준 없음과 허가서 매칭 실패를 구별; 실패를 자사기준으로 덮지 않음}
   - {id: B.2, instruction: 특정 기준값을 결과가 만족하는지 확인, rule_ids: [R07], components: [numeric_safety, judgement], coverage: active, scope: 수치·대상·단위가 연결된 값}
   - {id: B.3, instruction: 시험결과 단위와 기준 단위 일치 확인, rule_ids: [R13], coverage: active, scope: 단백질 분모까지 포함한 전체 단위}
-  - {id: B.4, instruction: 기준 수치와 결과 수치의 소수점 자릿수 일치 확인, rule_ids: [R14], coverage: active, scope: 같은 측정대상에 명시된 소수점; 일반적인 유효숫자 규칙과 구분}
+  - {id: B.4, instruction: 기준 대비 결과의 소수점 자릿수 부족을 별도로 확인, rule_ids: [R14], coverage: active, scope: 같은 측정대상에 명시된 소수점; 일반적인 유효숫자 규칙과 구분}
   - {id: B.5, instruction: 이상·초과·이하·미만 조건 적용, rule_ids: [R07, R08], components: [numeric_safety], coverage: active, scope: 경계값의 포함과 제외 구별}
   - {id: B.6, instruction: 최솟값과 최댓값 범위 내 결과 확인, rule_ids: [R19], components: [criteria_parser, numeric_safety], coverage: active, scope: 한 대상의 양쪽 경계}
   - {id: B.7, instruction: 여러 측정값의 합산 결과와 문서 총합 재계산, rule_ids: [R17, R30], coverage: partial, scope: 최종원액 직접 투입 성분; 하위 완충액 조성 중복 합산 금지}
@@ -39,7 +39,7 @@ requirements:
   - {id: B.13, instruction: '7.0~8.0 같은 범위 기준 확인', rule_ids: [R19], components: [criteria_parser], coverage: active, scope: B.6과 같은 연산자를 공유하되 요구항목은 보존}
   - {id: B.14, instruction: '검출되지 않아야 함에 대해 불검출·검출되지 않음·X 등을 같은 의미로 인식', components: [result_aliases, judgement], coverage: active, scope: X는 제품·시험·부재 기준에 한정한 MD 사전; 모든 X를 충족으로 보지 않음}
   - {id: B.15, instruction: '부재 조건과 퍼센트 이하 등의 복합 조건을 나누어 판정', rule_ids: [R08], components: [numeric_safety, JudgeEngine], coverage: partial, scope: 추출 가능한 대상별 조건; 정성 의미가 불명확하면 CLOVA 또는 보류}
-  - {id: B.16, instruction: '8.0 미만에 7.66처럼 수치는 통과해도 자릿수까지 확인', rule_ids: [R14], coverage: active, scope: B.4와 공동 검사; 기준의 소수점 정책 적용}
+  - {id: B.16, instruction: '8.0 미만에 7.66처럼 기준보다 정밀한 결과는 원래 수치로 비교', rule_ids: [R14], coverage: active, scope: B.4와 공동 검사; 기준의 소수점 정책 적용}
   - {id: B.17, instruction: 신청제품정보와 본문 정보의 일치 확인, rule_ids: [R04, R27], coverage: partial, scope: 제조번호·제조일·사용기간 등의 등록 필드}
   - {id: B.18, instruction: 제조년월일과 사용기간으로 최종 유효년월일 계산 후 신청제품정보 비교, rule_ids: [R11], coverage: active, scope: MD end_policy로 정확히 일치 또는 상한 준수 구분}
   - {id: B.19, instruction: 제조수량보다 신청수량이 적을 수 있는 일부 감소 가능성 확인, rule_ids: [R06], coverage: partial, scope: 신청수량 감소를 제조수량 불일치로 오인하지 않음; 초과 검사는 별도 연산 필요}
@@ -73,7 +73,7 @@ requirements:
   - {id: G11, instruction: 유효기간 허가사항 일치 여부, rule_ids: [R11], coverage: partial, scope: 현재 신청정보 사용기간으로 계산; 허가서 사용기간 변경 자체의 전수 검증은 별도}
   - {id: G12, instruction: 제조년월일 일치 여부, rule_ids: [R12, R27], coverage: active, scope: 같은 단계와 배치}
   - {id: G13, instruction: 약전 및 허가사항에 따른 시험 단위 정합성, rule_ids: [R13], coverage: active, scope: B.3 및 B.24}
-  - {id: G14, instruction: 시험기준의 유효자릿수 준수 여부, rule_ids: [R14], coverage: active, scope: 제공 정답표의 소수점 자릿수 정책}
+  - {id: G14, instruction: 시험기준의 유효자릿수 준수 여부, rule_ids: [R14], coverage: active, scope: 자릿수 부족은 별도 표기 검사에 반영하고 수치 판정은 유지}
   - {id: G15, instruction: 최종 서명일자 선후 관계, rule_ids: [R15], coverage: active, scope: 최종시험일과 비교}
   - {id: G16, instruction: 최종원액 저장기간 준수 여부, rule_ids: [R16, R25], coverage: active, scope: 실제 문서상 저장기한}
   - {id: G17, instruction: 최종원액 제조량의 주성분 및 첨가제 합산량 초과 여부, rule_ids: [R17], coverage: active, scope: 초과 검사와 R30 합계 일치 검사는 목적이 다름}

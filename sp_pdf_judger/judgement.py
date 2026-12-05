@@ -1465,16 +1465,16 @@ def _judge_limit_expression_text(
             PASS_LABEL,
             f"시험결과가 시험기준과 같거나 더 엄격한 제한값 표현으로 기재되어 {PASS_REASON_WORD}으로 판단했습니다.",
             "limit_expression",
-            c.threshold.pretty,
-            r.threshold.pretty,
+            " ".join(criteria.split()),
+            " ".join(result.split()),
         )
 
     return (
         FAIL_LABEL,
         f"시험결과 제한값이 시험기준보다 완화되어 {FAIL_REASON_WORD}으로 판단했습니다.",
         "limit_expression",
-        c.threshold.pretty,
-        r.threshold.pretty,
+        " ".join(criteria.split()),
+        " ".join(result.split()),
     )
 
 

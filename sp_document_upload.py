@@ -158,7 +158,11 @@ def render_upload_dialog(store: Path, documents: list, on_saved) -> None:
         if permit_files:
             names = ", ".join(f.name for f in permit_files)
             st.caption(f"연결할 허가서: {names}")
-        confirmed = st.checkbox("선택한 SP와 허가서의 제품 및 연결 관계를 확인했습니다.")
+        if target is None and not permit_files:
+            st.info("SP만 등록할 수 있습니다. 문서 자체 기준으로 검수하고 허가서 대조는 보류합니다. 나중에 허가서를 연결해 다시 검수할 수 있습니다.")
+            confirmed = bool(sp_files)
+        else:
+            confirmed = bool(permit_files) and st.checkbox("선택한 SP와 허가서의 제품 및 연결 관계를 확인했습니다.")
         if st.button("등록", type="primary", disabled=not confirmed):
             try:
                 uploaded_permits = [(f.name, f.getvalue()) for f in permit_files]
