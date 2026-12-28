@@ -1350,6 +1350,7 @@ def _extract_text_manufacturing_no_occurrences(
         idx
         for idx, line in enumerate(lines)
         if re.search(r"(?:제조번호|제\s*조\s*번호)", line)
+        and not re.match(r"사용된(?:최종원액|원획분|원료혈장)(?:의)?제조번호", re.sub(r"\s+", "", line))
     ]
     for idx in code_line_indexes:
         # A referenced input lot must not inherit the next (output) lot's date.

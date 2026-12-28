@@ -12,11 +12,17 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 import math
+import os
 from pathlib import Path
 import re
 import threading
 import time
 
+
+try:
+    REVIEW_WORKERS = max(1, min(4, int(os.getenv("SP_REVIEW_WORKERS", "4"))))
+except ValueError:
+    REVIEW_WORKERS = 4
 
 MAX_ATTEMPTS = 3
 RETRY_BUDGET_SECONDS = 150.0
@@ -62,7 +68,7 @@ _MESSAGES = {
 
 @contextmanager
 def clova_request_context(progress=None, cache_dir: Path | None = None):
-    token = _CONTEXT.set({"progress": progress, "cache_dir": cache_dir,
+    token = _CONTEXT.set({"progress": progress, "cache_dir": cache_dir, "lock": threading.Lock(),
                          "metrics": {"http_attempts": 0, "retries": 0, "cache_hits": 0}})
     try:
         yield
@@ -83,12 +89,13 @@ def request_metrics():
 def record_request_event(event):
     metrics = (_CONTEXT.get() or {}).get("metrics")
     if metrics is not None and event in metrics:
-        metrics[event] += 1
+        with _CONTEXT.get()["lock"]:
+            metrics[event] += 1
 
 
 def report_response_cache_hit():
     record_request_event("cache_hits")
-    _progress("CLOVA 동일 요청의 저장 응답 재사용 · API 호출 없음")
+    _progress("엘리스 동일 요청의 저장 응답 재사용 · API 호출 없음")
 
 
 def _progress(message):
@@ -180,7 +187,7 @@ def _gate_for(client, model):
     identity = f"{getattr(client, 'base_url', '')}|{getattr(client, 'api_key', '')}|{model}"
     key = hashlib.sha256(identity.encode()).hexdigest()
     with _GATE_LOCK:
-        return _GATES.setdefault(key, {"lock": threading.Lock(), "next": 0.0,
+        return _GATES.setdefault(key, {"lock": threading.Lock(), "slots": threading.BoundedSemaphore(REVIEW_WORKERS), "next": 0.0,
                                       "interval": 0.0, "cooldown": 0.0})
 
 
@@ -192,22 +199,25 @@ def completion_with_backoff(client, request, *, max_attempts: int | None = None)
     deadline = time.monotonic() + RETRY_BUDGET_SECONDS
     last_error = ClovaServiceError("rate_limit")
     for attempt in range(attempt_limit):
-        # Serialize provider traffic for this identity, not just start times.
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or not gate["lock"].acquire(timeout=max(0, remaining)):
+        if remaining <= 0 or not gate["slots"].acquire(timeout=max(0, remaining)):
             raise last_error
         try:
-            wait = max(0, gate["next"] - time.monotonic())
-            if wait >= deadline - time.monotonic():
-                raise ClovaServiceError("rate_limit", 429, retry_after=wait)
-            end = time.monotonic() + wait
-            while time.monotonic() < end:
-                remaining_wait = end - time.monotonic()
+            # Reserve only the start time. Recheck after sleep in case a
+            # concurrent response extended the shared provider cooldown.
+            while True:
+                with gate["lock"]:
+                    now = time.monotonic()
+                    wait = gate["next"] - now
+                    if now >= deadline or gate["next"] >= deadline:
+                        raise ClovaServiceError("rate_limit", 429, retry_after=max(0, wait))
+                    if wait <= 0:
+                        gate["next"] = now + gate["interval"]
+                        break
                 if wait > 2:
-                    _progress(f"{MODEL_SERVICE_NAME} 호출 간격 조절 · 재요청까지 {math.ceil(remaining_wait)}초 · 시도 {attempt + 1}/{attempt_limit}")
-                time.sleep(min(1, remaining_wait))
+                    _progress(f"{MODEL_SERVICE_NAME} 호출 간격 조절 · 재요청까지 {math.ceil(wait)}초 · 시도 {attempt + 1}/{attempt_limit}")
+                time.sleep(min(1, wait))
             _progress(f"{MODEL_SERVICE_NAME} 응답 대기 · 시도 {attempt + 1}/{attempt_limit}")
-            gate["next"] = time.monotonic() + gate["interval"]
             kwargs = dict(request, timeout=min(REQUEST_TIMEOUT_SECONDS, max(.1, deadline - time.monotonic())))
             try:
                 record_request_event("http_attempts")
@@ -222,11 +232,12 @@ def completion_with_backoff(client, request, *, max_attempts: int | None = None)
                 else:  # Compatible clients and test doubles without raw headers.
                     response = completions.create(**kwargs)
                     headers = getattr(response, "headers", {})
-                gate["next"] = max(gate["next"], time.monotonic() + retry_delay(headers))
-                # Keep slower pacing through the quota window instead of
-                # resetting to 2s immediately after one successful retry.
-                if time.monotonic() > gate["cooldown"]:
-                    gate["interval"] = gate["interval"] * .9
+                with gate["lock"]:
+                    gate["next"] = max(gate["next"], time.monotonic() + retry_delay(headers))
+                    # Keep slower pacing through the quota window instead of
+                    # resetting to 2s immediately after one successful retry.
+                    if time.monotonic() > gate["cooldown"]:
+                        gate["interval"] = gate["interval"] * .9
                 return response
             except Exception as exc:
                 if allows_schema_fallback(exc):
@@ -235,11 +246,12 @@ def completion_with_backoff(client, request, *, max_attempts: int | None = None)
                 retryable = last_error.kind in {"rate_limit", "timeout", "connection"} or (
                     last_error.status_code is not None and last_error.status_code >= 500)
                 delay = max(last_error.retry_after, 10 * 2 ** attempt)
-                if last_error.kind == "rate_limit":
-                    gate["interval"] = min(20.0, max(5.0, gate["interval"] * 2))
-                    gate["cooldown"] = time.monotonic() + 60
-                if retryable:
-                    gate["next"] = max(gate["next"], time.monotonic() + delay)
+                with gate["lock"]:
+                    if last_error.kind == "rate_limit":
+                        gate["interval"] = min(20.0, max(5.0, gate["interval"] * 2))
+                        gate["cooldown"] = time.monotonic() + 60
+                    if retryable:
+                        gate["next"] = max(gate["next"], time.monotonic() + delay)
                 safe = last_error.as_dict()
                 body = getattr(exc, "body", {})
                 detail = body.get("error", body) if isinstance(body, dict) else {}
@@ -252,5 +264,5 @@ def completion_with_backoff(client, request, *, max_attempts: int | None = None)
                     raise last_error from exc
                 _progress(f"{MODEL_SERVICE_NAME} {last_error.kind} · {math.ceil(delay)}초 후 제한 재시도 {attempt + 2}/{attempt_limit}")
         finally:
-            gate["lock"].release()
+            gate["slots"].release()
     raise last_error

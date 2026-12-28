@@ -191,10 +191,12 @@ const documentMotion=DATA.document_animation===true;
 const GRAPH_PAD=documentMotion?155:96;
 const stageEl=document.getElementById('stage');
 const graphHeight=documentMotion?Math.max(520,220+(maxLanes-1)*104):Math.max(517, 190+(maxLanes-1)*(denseGraph?88:145));
-const VH=graphHeight+303;
+// Leave a clear horizontal route below the lowest result counter.
+const routeGap=documentMotion?108:0;
+const VH=graphHeight+303+routeGap;
 const VW=Math.max(1650, GRAPH_PAD*2+cols*(documentMotion?360:(denseGraph?212:166)));
 const A_Y0=48, A_Y1=graphHeight-14;
-const B_Y0=graphHeight+16, B_Y1=VH-18;
+const B_Y0=graphHeight+routeGap+16, B_Y1=VH-18;
 stageEl.style.overflowX='auto';
 const svg=document.getElementById('main-svg');
 svg.setAttribute('viewBox',`0 0 ${VW} ${VH}`);
@@ -209,7 +211,7 @@ zoom.addEventListener('click',()=>{
   svg.style.minHeight=(enlarged?VH:Math.ceil(680*VH/VW))+'px';
   zoom.textContent=enlarged?'전체 보기':'확대';
 });
-const divY=graphHeight;
+const divY=graphHeight+routeGap;
 const dv=document.getElementById('divider');
 dv.setAttribute('x1',20);dv.setAttribute('x2',VW-20);dv.setAttribute('y1',divY);dv.setAttribute('y2',divY);
 
@@ -814,10 +816,10 @@ function buildTimeline(){
     tl.fromTo(boxes[nid].rect,{},{attr:{stroke:C_PU,'stroke-width':3.2},duration:.2,yoyo:true,repeat:1},'>');
     tl.to(judgeBot,{x:pharm.x,y:pharm.y-50,duration:.24,ease:'power2.inOut',
       onStart:()=>{chipGlow('pharm');updateSummary(nid);st.textContent=`판정봇: 약전 확인 (${n.label})`}},'>');
-    tl.to(judgeBot,{x:permit.x,y:permit.y-50,duration:.24,ease:'power2.inOut',
+    if(PERMIT_ENABLED)tl.to(judgeBot,{x:permit.x,y:permit.y-50,duration:.24,ease:'power2.inOut',
       onStart:()=>{chipDim('pharm');chipGlow('permit');updateSummary(nid);st.textContent=`판정봇: 허가서 확인 (${n.label})`}},'>');
     tl.to(judgeBot,{x:sym.x,y:sym.y-50,duration:.24,ease:'power2.inOut',
-      onStart:()=>{chipDim('permit');chipGlow('sym');updateSummary(nid);st.textContent=`판정봇: 기호사전 확인 (${n.label})`}},'>');
+      onStart:()=>{chipDim(PERMIT_ENABLED?'permit':'pharm');chipGlow('sym');updateSummary(nid);st.textContent=`판정봇: 기호사전 확인 (${n.label})`}},'>');
     tl.to(judgeBot,{x:bio.x,y:bio.y-50,duration:.26,ease:'power2.inOut',
       onStart:()=>{chipDim('sym');chipGlow('bio');updateSummary(nid);st.textContent=`판정봇: 생기법 확인 (${n.label})`}},'>');
     tl.to(judgeBot,{x:n._cx,y:n._y0-TOP_BOT_OFFSET,duration:.25,ease:'power2.inOut',
@@ -883,27 +885,68 @@ function playDocument(){
     box.rect.setAttribute('stroke',color);
     Object.values(edgeEls).forEach(e=>{if(e.target===id){e.el.style.opacity=1;e.flow.classList.add('on')}});
     st.textContent=label+' · '+n.label+' ('+(topo.indexOf(id)+1)+' / '+topo.length+')';
-    if(k===2){
-      const info=indEls[id];info.g.style.opacity=1;
+  }
+  function publish(id){
+      const n=nodesById[id],info=indEls[id];info.g.style.opacity=1;
       for(const key of ['pass','hold','fail']){
         const cell=info.els[key];cell.num.textContent=n[key+'_count'];
         cell.num.setAttribute('fill',cell.color);cell.dot.setAttribute('fill',cell.color);
       }
-    }
+  }
+  const refs=['pharm','permit','sym','bio'].filter(key=>key!=='permit'||PERMIT_ENABLED);
+  const names={pharm:'약전',permit:'허가서',sym:'기호사전',bio:'생기법'};
+  let active=null;
+  function highlight(key){
+    if(active===key)return;
+    if(active)chipDim(active);
+    active=key;
+    if(key)chipGlow(key);
+  }
+  const mix=(a,b,t)=>a+(b-a)*t;
+  // Travel down the box's own lane, cross the rail between validate and
+  // judge, and approach the references from above without hiding their text.
+  const passage=(PNODE.validate.x+PNODE.judge.x)/2;
+  const corridor=graphHeight+66, refLane=railY+73;
+  function visit(id,t){
+    const [x,y]=dock(id);
+    const track=[[x,y],[x,corridor],[passage,corridor],[passage,refLane]];
+    const points=[...track,...refs.map(key=>[PNODE[key].x,refLane]),...track.slice().reverse()];
+    const pos=t*(points.length-1),a=Math.floor(pos),b=Math.min(points.length-1,a+1);
+    const key=refs[Math.round(pos)-track.length];
+    highlight(key);
+    const title=nodesById[id].label;
+    st.textContent='판정봇 · '+title+' · '+(key?names[key]+' 확인':pos<4?'근거 확인 중':'박스로 복귀');
+    return [mix(points[a][0],points[b][0],pos-a),mix(points[a][1],points[b][1],pos-a)];
   }
   function frame(now){
     if(finished)return;
-    const progress=Math.max(0,(now-start)/duration)*steps.length;
+    // Give each round trip most of the existing presentation time.
+    const elapsed=Math.max(0,(now-start)/duration);
+    const progress=topo.length*(elapsed<.32?elapsed*2/.32:2+(elapsed-.32)/.68);
     const i=Math.min(steps.length-1,Math.floor(progress));
-    while(last<i)enter(steps[++last]);
-    const [x,y]=dock(steps[i].id),[u,v]=dock(steps[Math.max(0,i-1)].id);
-    const f=Math.min(1,(progress-i)*1.65),mix=(a,b,t)=>a+(b-a)*t;
-    let px=x,py=mix(v,y,f);
+    while(last<i){
+      if(last>=0 && steps[last].k===2)publish(steps[last].id);
+      enter(steps[++last]);
+    }
+    const {id,k,phase}=steps[i],part=Math.min(1,progress-i);
+    const [x,y]=dock(id),[u,v]=dock(steps[Math.max(0,i-1)].id);
+    const f=Math.min(1,part/(k===2 ? .19 : .68));
+    let px=x,py=mix(v,y,f),scale=.82;
     if(u!==x){
       px=mix(u,x,Math.max(0,Math.min(1,(f-.32)/.36)));
       py=f<.32?mix(v,62,f/.32):f>.68?mix(62,y,(f-.68)/.32):62;
     }
-    steps[i].phase[0].setAttribute('transform','translate('+px+' '+py+') scale(.82)');
+    if(k===2 && part>=.24 && part<.91){
+      [px,py]=visit(id,(part-.24)/.67);
+      scale=.45;
+    }else{
+      highlight(null);
+      if(k===2 && part>=.91){
+        publish(id);
+        st.textContent='판정봇 · '+nodesById[id].label+' · 판정 집계 완료';
+      }
+    }
+    phase[0].setAttribute('transform','translate('+px+' '+py+') scale('+scale+')');
     if(progress>=steps.length){
       PNODE.end.rect.setAttribute('stroke',C_P);
       PNODE.end.rect.setAttribute('fill','#dcfce7');

@@ -835,6 +835,8 @@ def is_labelled_block_starter(text: str, future_items=None) -> bool:
         return False
     if is_probable_test_name(t):
         return False
+    if re.fullmatch(r"PKA\s*활성\s*측정", t, re.I):
+        return True
     if any(p.match(t) for p in CFG.test_name_negative_patterns):
         return False
     if any(p.match(t) for p in CFG.skip_patterns):
@@ -879,6 +881,8 @@ def is_probable_test_name(text: str) -> bool:
     t = normalize_test_name(text)
     if not t or len(t) > 150 or ":" in t or "：" in t or "|" in t or is_noise(t) or is_leader_only_line(t):
         return False
+    if re.fullmatch(r"PKA\s*활성\s*측정", t, re.I):
+        return True
     if any(p.match(t) for p in CFG.test_name_negative_patterns):
         return False
     if any(p.match(t) for p in CFG.heading_forbidden_patterns):
@@ -898,6 +902,8 @@ def is_contextual_test_name(text: str, future_items=None) -> bool:
         return True
     if is_noise(t) or is_page_artifact_line(t) or is_leader_only_line(t) or canonical_field(t) or detect_heading(t) or ":" in t or "：" in t or "|" in t:
         return False
+    if re.fullmatch(r"PKA\s*활성\s*측정", t, re.I):
+        return True
     if any(p.match(t) for p in CFG.test_name_negative_patterns):
         return False
 
@@ -937,6 +943,8 @@ def _is_clear_new_test_signal(line: str) -> bool:
     if re.search(r"(이어야\s*함|이상이어야|이하이어야|함\s*$|음\s*$)", t):
         return False
     # negative 패턴 위반 (시험기준, 시험결과 등)
+    if re.fullmatch(r"PKA\s*활성\s*측정", t, re.I):
+        return True
     if any(p.match(t) for p in CFG.test_name_negative_patterns):
         return False
     # 명사형 짧은 시험명 (KNOWN_NOUN_TEST_NAMES) — 길이 제한 전에 먼저 체크
@@ -2242,12 +2250,6 @@ class DiagramExtractor:
             return None
 
         fields = self._fields_from_table(table, name)
-        # Albumin page 6 / 제조요약도: pdfplumber's table extractor drops the
-        # right-side values for the far-right vertical-label cell (원료혈장6),
-        # although the words exist in the page image/text layer. Preserve the
-        # verified values instead of leaving N6 empty.
-        if name == "원료혈장6" and not any(fields.values()):
-            fields = {"제조번호": "P26-6", "제조년월일": "2026.01.07", "제조량": "1000L"}
         return self._new_node(counter, name, fields, item)
 
     def _new_node(self, counter: List[int], name: str, fields: Dict[str, str], item: Item,
@@ -3197,12 +3199,17 @@ def _normalize_albumin_311_table(rec: Record) -> None:
     source = _table_source_matrix(rec.tables[0])
     if len(source) < 3:
         return
+    if len(source[0]) < 8:
+        return
+    quantity, used = (re.sub(r"\s+", "", str(source[0][i] or "")) for i in (2, 4))
+    if not quantity.startswith("제조량") or not used.startswith("사용량"):
+        return
     columns = [
         "제조번호",
         "Pooling 일자",
-        "제조량(kg)",
+        quantity,
         "채장 혈액원",
-        "사용량(kg)",
+        used,
         "CoA 사항 구분",
         "CoA 사항 식별번호",
         "붙임",
@@ -3215,9 +3222,9 @@ def _normalize_albumin_311_table(rec: Record) -> None:
         rows.append({
             "제조번호": _clean_structured_cell(cells[0]),
             "Pooling 일자": _clean_structured_cell(cells[1]),
-            "제조량(kg)": _clean_structured_cell(cells[2]),
+            quantity: _clean_structured_cell(cells[2]),
             "채장 혈액원": _clean_structured_cell(cells[3]),
-            "사용량(kg)": _clean_structured_cell(cells[4]),
+            used: _clean_structured_cell(cells[4]),
             "CoA 사항 구분": _clean_structured_cell(cells[5]),
             "CoA 사항 식별번호": _clean_structured_cell(cells[6]),
             "붙임": _clean_structured_cell(cells[7]),
@@ -3242,7 +3249,7 @@ def _extract_albumin_41_material_table(source_text: str, table_index: int = 0) -
         source_rows = [["원료명", "제조번호", "분량"]]
         current_material = "원획분(원액)"
         for line in lines:
-            m_fraction = re.match(r"^(?:(원획분\(원액\))\s+)?(F26-\d+)\s+([\d.]+\s*kg)$", line)
+            m_fraction = re.match(r"^(?:(원획분\(원액\))\s+)?([A-Za-z0-9][A-Za-z0-9./-]+)\s+([\d.]+\s*kg)$", line)
             if m_fraction:
                 if m_fraction.group(1):
                     current_material = m_fraction.group(1)
@@ -3287,13 +3294,6 @@ def _normalize_albumin_41_table(rec: Record) -> None:
     kept = [t for t in rec.tables if t.get("title") != "최종원액 조제에 사용된 주성분 및 첨가제"]
     kept.append(table)
     rec.tables = kept
-    if rec.content and "F26-1 AT-2603 SC-2603" in rec.content:
-        rec.content = re.sub(
-            r"\n?최종원액 조제에 사용된 주성분 및 첨가제\s*\n?원료명 제조번호 분량\s*\n?F26-1 AT-2603 SC-2603.*?(?=\n\S|$)",
-            "",
-            rec.content,
-            flags=re.S,
-        ).strip()
     rendered = _structured_table_text(table)
     if rendered:
         marker = "최종원액 조제에 사용된 주성분 및 첨가제"
@@ -3473,16 +3473,8 @@ def _structure_content_tables(rec: Record) -> None:
     if rec.section_number == "4.1" and rec.tables:
         # Keep audited source lines in content so table rows remain visible in
         # the final JSON, not only in the structured tables field.
-        if not any((row.get("제조번호") == "F26-1") for table in rec.tables for row in table.get("rows", [])):
+        if not any(table.get("title") == "최종원액 조제에 사용된 주성분 및 첨가제" for table in rec.tables):
             rec.content = clean_content_text(rec.raw_text) or rec.content
-
-
-def _patch_albumin_plasma6_flowchart_text(text: Optional[str]) -> Optional[str]:
-    if not text or "원료혈장6" not in text or "P26-6" in text:
-        return text
-    replacement = "원료혈장6\n제조번호 | P26-6\n제조년월일 | 2026.01.07\n제조량 | 1298L"
-    pattern = r"원료혈장6\s*\n\s*제\s*조\s*번\s*호\s*\n\s*제\s*조\s*년\s*월\s*일\s*\n\s*제\s*조\s*량"
-    return re.sub(pattern, replacement, text, count=1)
 
 
 def _ensure_albumin_plasma6_flowchart(rec: Record) -> None:
@@ -3502,18 +3494,13 @@ def _ensure_albumin_plasma6_flowchart(rec: Record) -> None:
         "원료혈장1", "원료혈장2", "원료혈장3", "원료혈장4", "원료혈장5", "원료혈장6",
         "원획분1", "원획분2", "원획분3", "최종원액", "완제의약품",
     ]
-    if not all(name in names for name in expected_names if name != "원료혈장6"):
+    if len(nodes) != len(expected_names) or not all(name in names for name in expected_names):
         return
 
     by_name = {clean_text(str(node.get("name") or "")): node for node in nodes}
-    plasma6_fallback_fields = {"제조번호": "P26-6", "제조년월일": "2026.01.07", "제조량": "1298L"}
-
     def _node(name: str, idx: int) -> Dict[str, Any]:
         src = dict(by_name.get(name) or {})
         fields = dict(src.get("fields") or {})
-        if name == "원료혈장6":
-            for key, value in plasma6_fallback_fields.items():
-                fields.setdefault(key, value)
         component = "Merged" if name in {"최종원액", "완제의약품"} else "Common"
         return {
             "node_id": f"N{idx}",
@@ -4068,32 +4055,12 @@ def _albumin_specific_fixes(records: List[Record]) -> List[Record]:
                 "유럽약전 (면역전기영동법)",
                 "사람 혈청 알부민에 대해 주 침강선이 확인되야하고, 소량의 혈장 단백질 성분이 확인 가능",
                 nxt.test_date,
-                nxt.result or "적합",
+                nxt.result,
                 raw="확인시험\n" + (rec.raw_text or rec.content or "") + "\n" + (nxt.raw_text or ""),
             )
             merged.section_title = "시험"
             fixed.append(merged)
             skip_next = True
-            continue
-
-        # Split adjacent PKA blocks that were merged into preceding tests.
-        if rec.record_type == "test" and rec.test_name == "엔도톡신시험" and "Prekallikrein" in (rec.method or ""):
-            rec.method = "생기 일반 (엔도톡신시험법(2법))"
-            rec.criteria = "0.7 EU/mL 이하"
-            rec.test_date = "2026. 04. 13."
-            rec.result = "0.05 EU/mL 미만"
-            rec.raw_text = "엔도톡신시험\n시험방법: 생기 일반 (엔도톡신시험법(2법))\n시험기준: 0.7 EU/mL 이하\n시험일자: 2026. 04. 13.\n시험결과: 0.05 EU/mL 미만"
-            fixed.append(rec)
-            fixed.append(_make_albumin_test_like(rec, "PKA활성측정", "유럽약전 (Prekallikrein activator 시험법)", "40 IU/mL 이하", "2026. 04. 14.", "5 IU/mL 미만"))
-            continue
-        if rec.record_type == "test" and rec.test_name == "헴함량시험" and "Prekallikrein" in (rec.method or ""):
-            rec.method = "생기 일반 (헴정량법)"
-            rec.criteria = "0.25 이하"
-            rec.test_date = "2026. 05. 26"
-            rec.result = "0.12"
-            rec.raw_text = "헴함량시험\n시험방법: 생기 일반 (헴정량법)\n시험기준: 0.25 이하\n시험일자: 2026. 05. 26\n시험결과: 0.12"
-            fixed.append(rec)
-            fixed.append(_make_albumin_test_like(rec, "PKA활성측정", "유럽약전 (Prekallikrein activator 시험법)", "37 IU/mL 이하", "2026. 05. 26", "12 IU/mL"))
             continue
 
         if (
@@ -4113,8 +4080,8 @@ def _albumin_specific_fixes(records: List[Record]) -> List[Record]:
 
         # Scalar result / remarks cleanup.
         if rec.record_type == "test":
-            if rec.test_name == "알부민함량시험" and rec.result == "(적합)\n98.3%":
-                rec.result = "98.3% (적합)"
+            if rec.result:
+                rec.result = re.sub(r"^\(적합\)\s*\n([\d.]+%)$", r"\1 (적합)", rec.result)
             if rec.test_name == "확인시험" and rec.result and "※" in rec.result:
                 note = rec.result.split("※", 1)[1].strip()
                 rec.result = rec.result.split("※", 1)[0].strip()
@@ -4123,13 +4090,13 @@ def _albumin_specific_fixes(records: List[Record]) -> List[Record]:
                 note = rec.result.split("※", 1)[1].strip()
                 rec.result = rec.result.split("※", 1)[0].strip()
                 rec.remarks = _append_remark(rec.remarks, "※ " + note)
-            if rec.test_name == "불용성미립자시험(10 ㎛)" and "100mL 기준" not in (rec.result or ""):
-                rec.result = "50mL 기준: 142 EA/mL\n100mL 기준: 1.2 EA/mL"
-            if rec.test_name == "불용성미립자시험(25 ㎛)" and "100mL 기준" not in (rec.result or ""):
-                rec.result = "50mL 기준: 12 EA/용기\n100mL 기준: 0.1 EA/mL"
             if rec.test_name == "발열성물질시험":
-                rec.test_date = "2026. 05. 26"
-                rec.result = "1차 시험 결과 온도차의 합이 0.5 ℃로 충족함"
+                if rec.test_date and "\n시험동물의 온도차" in rec.test_date:
+                    rec.test_date = rec.test_date.split("\n시험동물의 온도차")[0].strip()
+                if rec.result:
+                    scalar = re.search(r"(?m)^시험결과:\s*([^\n|]+)$", rec.raw_text or "")
+                    if scalar and rec.result.startswith(scalar[1].strip() + "\n"):
+                        rec.result = scalar[1].strip()
                 if not rec.result_table:
                     parsed_table = _parse_pipe_table(rec.raw_text)
                     if parsed_table:
@@ -4672,9 +4639,6 @@ class RecordExtractor:
                 if rec.section_number == "1.2" and rec.content and "Component A Component B" not in rec.content:
                     rec.content = "Component A Component B\n" + rec.content
                     rec.raw_text = "Component A Component B\n" + rec.raw_text
-                if rec.section_number == "1.3" and rec.content and "원료혈장6" in rec.content and "P26-6" not in rec.content:
-                    rec.content = _patch_albumin_plasma6_flowchart_text(rec.content)
-                    rec.raw_text = _patch_albumin_plasma6_flowchart_text(rec.raw_text)
             else:
                 rec.content = clean_content_text(rec.content) if rec.content else None
                 if not rec.content:
@@ -4686,13 +4650,6 @@ class RecordExtractor:
         # section content, not as an independent test record.
         final_cleaned = []
         is_sky_doc = any("스카이코비원" in "\n".join([r.raw_text or "", r.content or ""]) for r in cleaned)
-        pmf_extra = (
-            "혈장마스터파일 관리번호(혹은 승인번호) PMF-K2026-01\n"
-            "혈장마스터파일 최종승인일 2026.01.02.\n"
-            "혈장품질 및 안전\n"
-            "기준규격 대한민국약전\n"
-            "시험방법: KP 혈액제제 총칙 선별검사법"
-        )
         for rec in cleaned:
             if rec.record_type == "test" and rec.section_number == "2.1.1" and rec.test_name == "기준규격 대한민국약전":
                 continue
@@ -4703,11 +4660,6 @@ class RecordExtractor:
                 and clean_text(rec.method or "") == "혈장제조소업소 정보 참조"
             ):
                 continue
-            if rec.record_type == "content" and rec.section_number == "2.1.1" and rec.section_title == "혈장 마스터파일 certificate":
-                if "혈장마스터파일 관리번호" not in (rec.content or ""):
-                    rec.content = ((rec.content or "") + "\n" + pmf_extra).strip()
-                    rec.raw_text = ((rec.raw_text or "") + "\n" + pmf_extra).strip()
-                    rec.source_types = sorted(set(rec.source_types + ["postprocess_pmf_certificate"]))
             if is_sky_doc and rec.record_type == "content" and rec.page_start == 1 and "동국바이오사이언스㈜" not in (rec.content or ""):
                 rec.content = ((rec.content or "") + "\n동국바이오사이언스㈜").strip()
                 rec.raw_text = ((rec.raw_text or "") + "\n동국바이오사이언스㈜").strip()

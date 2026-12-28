@@ -588,3 +588,14 @@ def test_full_test_period_must_fit_inside_stage_window() -> None:
 
     assert [item.status for item in chol.test_dates] == ["합격", "불합격", "불합격"]
     assert chol.test_dates[0].date_text == "2025.01.02~2025.02.28"
+
+
+def test_stage_button_keeps_navigation_inside_result_frame():
+    card = StageTestCard("원료혈장1", 10, 20, "left", 12, 0, 6, 18, test_section="2.2.1")
+    markup = _render_stage_test_card(card)
+    assert '<button type="button"' in markup
+    assert 'data-test-section="2.2.1"' in markup
+    assert 'href=' not in markup
+    assert 'p.open=true' in markup and 'scrollIntoView' in markup
+    card.test_section = ""
+    assert 'href=' not in _render_stage_test_card(card)

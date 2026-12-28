@@ -186,18 +186,21 @@ def test_precision_requires_result_for_each_applicable_item(result):
 
 
 def test_precision_keeps_mismatch_and_missing_audit():
-    value = digit_check("95.00%", "")
+    value = digit_check("95%", "")
     assert value.status == "FAIL"
     assert value.details["incomplete_evidence"]
 
 
 def test_precision_control():
     assert digit_check("95.0%", "99.0%").status == "PASS"
-    assert digit_check("95.00%").status == "FAIL"
+    assert digit_check("95.00%").status == "PASS"
+    assert digit_check("95%").status == "FAIL"
 
 
 @pytest.mark.parametrize("criteria,result,expected", [
-    ("8.0 미만", "7.66", "FAIL"),
+    ("8.0 미만", "7.66", "PASS"),
+    ("6.3~7.2", "6.95", "PASS"),
+    ("8.0 미만", "7", "FAIL"),
     ("8.0 미만", "7.6", "PASS"),
     ("8.0 이상", "8.2", "PASS"),
     ("≤ 8.0", "7.6", "PASS"),

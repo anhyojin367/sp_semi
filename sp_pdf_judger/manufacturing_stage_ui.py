@@ -39,6 +39,7 @@ class StageTestCard:
     manufacturing_failures: int = 0
     manufacturing_holds: int = 0
     validation_target: str = ""
+    test_section: str = ""
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -555,8 +556,8 @@ def _evaluation_status_key(evaluation: Any) -> str:
     return ""
 
 
-def _record_by_order_idx(result: ProcessingResult) -> dict[int, Any]:
-    out: dict[int, Any] = {}
+def _record_by_order_idx(result: ProcessingResult) -> dict[float, Any]:
+    out: dict[float, Any] = {}
 
     for record in list(getattr(result, "extracted_records", []) or []):
         order_idx = _get(record, "order_idx", None)
@@ -568,7 +569,7 @@ def _record_by_order_idx(result: ProcessingResult) -> dict[int, Any]:
             continue
 
         try:
-            out[int(order_idx)] = record
+            out[float(order_idx)] = record
         except Exception:
             continue
 
@@ -781,7 +782,7 @@ def _albumin_card_position(display_name: str) -> tuple[float, float, str]:
     # vertical positions track the visible process rows in the rendered summary.
     positions = {
         _norm_match("원료혈장1"): (10.0, 22.0, "left"),
-        _norm_match("원획분"): (81.0, 48.0, "right"),
+        _norm_match("원획분1"): (81.0, 48.0, "right"),
         _norm_match("최종원액"): (81.0, 62.0, "right"),
         _norm_match("완제의약품"): (81.0, 80.0, "right"),
     }
@@ -791,6 +792,7 @@ def _albumin_card_position(display_name: str) -> tuple[float, float, str]:
 def _build_stage_test_summary_map(result: ProcessingResult) -> dict[str, dict]:
     evaluations = list(getattr(result, "evaluations", []) or [])
     record_map = _record_by_order_idx(result)
+    albumin = _is_albumin_result(result)
 
     stage_names = [
         stage["display_name"]
@@ -835,15 +837,26 @@ def _build_stage_test_summary_map(result: ProcessingResult) -> dict[str, dict]:
 
         if order_idx is not None:
             try:
-                record = record_map.get(int(order_idx))
+                record = record_map.get(float(order_idx))
             except Exception:
                 record = None
 
+        owner = ""
+        if record and albumin:
+            from .albumin_checks import stage
+            owner = stage(record)
+            if owner in {"원료혈장", "원획분"} and _norm_match(owner + "1") in out:
+                owner += "1"
         for stage_name in unique_stage_names:
-            if not _stage_matches_evaluation(stage_name, evaluation, record):
+            if owner and _norm_match(stage_name) != _norm_match(owner):
+                continue
+            if not owner and not _stage_matches_evaluation(stage_name, evaluation, record):
                 continue
 
             stage_key = _norm_match(stage_name)
+            section = _get(evaluation, "section_number") or _get(record, "section_number")
+            if section and _get(evaluation, "record_type") == "test":
+                out[stage_key].setdefault("test_section", str(section))
             lot_judgements = list(_get(evaluation, "lot_judgements", []) or [])
 
             if lot_judgements:
@@ -946,6 +959,7 @@ def build_stage_info_cards(
                 manufacturing_failures=int(failure_map.get(key, 0)),
                 manufacturing_holds=int(hold_map.get(key, 0)),
                 validation_target=display_name,
+                test_section=summary_map.get(key, {}).get("test_section", ""),
             )
         )
 
@@ -962,12 +976,13 @@ def build_stage_info_cards(
             info = override_info
             display_name = str(info["stage_name"])
 
+        x, y, side = _albumin_card_position(display_name) if albumin_result else (50.0, 95.0, "right")
         cards.append(
             StageTestCard(
                 display_name=display_name,
-                x_pct=50.0,
-                y_pct=95.0,
-                side="right",
+                x_pct=x,
+                y_pct=y,
+                side=side,
                 passed=int(info["passed"]),
                 failed=int(info["failed"]),
                 held=int(info["held"]),
@@ -976,6 +991,7 @@ def build_stage_info_cards(
                 manufacturing_failures=int(failure_map.get(key, 0)),
                 manufacturing_holds=int(hold_map.get(key, 0)),
                 validation_target=display_name,
+                test_section=summary_map.get(key, {}).get("test_section", ""),
             )
         )
 
@@ -1019,6 +1035,7 @@ def build_stage_info_cards(
                 validation_target=card.validation_target or card.display_name,
             )
         target = grouped[key]
+        target.test_section = target.test_section or card.test_section
         target.passed += card.passed
         target.failed += card.failed
         target.held += card.held
@@ -1150,19 +1167,29 @@ def _render_stage_test_card(card: StageTestCard, dense_layout: bool = False) -> 
     test_anchor = html.escape(_stage_anchor_key(card.display_name))
     test_target_id = f"mfg-stage-{test_anchor}"
 
+    # Fragment URLs inside Streamlit srcdoc may navigate the iframe to the
+    # parent application. A button must never navigate, even on missing targets.
+    section = html.escape(card.test_section, quote=True)
     onclick = (
         "event.stopPropagation();"
-        "try{"
-        "var id=this.getAttribute('data-mfg-target');"
-        "var el=document.getElementById(id);"
-        "if(el){event.preventDefault();el.scrollIntoView({behavior:'smooth',block:'start'});return false;}"
-        "}catch(e){}"
-        "return true;"
+        "const key=this.dataset.testSection;"
+        "let el=key && Array.from(document.querySelectorAll('details[data-sp-section]'))"
+        ".find(d=>d.dataset.spSection===key);"
+        "if(!el)el=document.getElementById(this.dataset.mfgTarget);"
+        "if(!el){this.title='연결된 시험 결과가 없습니다.';return;}"
+        "while(el.classList.contains('mfg-scroll-anchor') && el.nextElementSibling)"
+        "el=el.nextElementSibling;"
+        "for(let p=el;p;p=p.parentElement)if(p.tagName==='DETAILS')p.open=true;"
+        "requestAnimationFrame(()=>{"
+        "const heading=el.querySelector(':scope > summary')||el;"
+        "heading.focus({preventScroll:true});"
+        "el.scrollIntoView({behavior:'smooth',block:'start',inline:'nearest'});"
+        "});"
     )
 
     return f"""
-    <a class="mfg-side-card {border_class}"
-       href="#{test_target_id}"
+    <button type="button" class="mfg-side-card {border_class}"
+       data-test-section="{section}"
        data-mfg-target="{test_target_id}"
        onclick="{onclick}"
        style="left:{left}; top:{top:.2f}%;"
@@ -1176,7 +1203,7 @@ def _render_stage_test_card(card: StageTestCard, dense_layout: bool = False) -> 
         </div>
 
         <div class="mfg-total-row">총 {card.total}개</div>
-    </a>
+    </button>
     """
 
 

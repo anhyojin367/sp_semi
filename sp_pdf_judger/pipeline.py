@@ -5,6 +5,7 @@ unused checks remain in the original Git snapshot, not in the runtime module.
 """
 from __future__ import annotations
 import hashlib
+from .review_parallel import judge_ordered
 import re
 import tempfile
 from dataclasses import asdict
@@ -32,7 +33,7 @@ from .permit_grouping import build_permit_groups
 from .permit_llm_protocol import build_group_batch_prompt
 from .permit_pdf_store import PermitPdfStore
 from .preview import render_first_page
-from .rag import UcumRagStore
+from .rag import UcumRagStore, reference_store
 from .manufacturing_info_validator import _norm_match
 from .schemas import Evaluation, ProcessingResult, Summary
 from .sp_table_result_generalizer import expand_table_records_for_judgement
@@ -1190,7 +1191,7 @@ class DocumentJudgePipeline:
         active_permit_policy = (
             self.permit_resolution.policy if permit_enabled else None
         )
-        self.rag_store = UcumRagStore()
+        self.rag_store = reference_store(UcumRagStore)
         self.llm_client = ClovaJudgeClient(
             domain_detail_context=self.detail_profile.render_for_llm(),
             execution_settings=llm_execution_settings,
@@ -1349,19 +1350,17 @@ class DocumentJudgePipeline:
                 )
             )
         else:
-            for test_index, record in enumerate(test_records, 1):
-                progress(f"시험 {test_index}/{len(test_records)} · {record.section_title or ''} · {record.test_name or ''}")
+            def judge_one(engine, record):
+                units = []
                 priority_eval, priority_meta = _general_method_priority_evaluation(record)
-                authoritative = bool(self.judge_engine.permit_policy and self.judge_engine.permit_policy.authoritative)
+                authoritative = bool(engine.permit_policy and engine.permit_policy.authoritative)
                 if priority_eval is not None and not authoritative and not result_is_requirement(record.criteria, record.result):
-                    evaluations.append(priority_eval)
-                    priority_general_applied.extend(priority_meta.get("applied", []))
-                    continue
+                    return priority_eval, None, [], priority_meta.get("applied", [])
                 normalized = normalize_record_units(
                     record,
                     rule_book,
                     rule_product,
-                    audit=unit_normalizations,
+                    audit=units,
                 )
                 normalized, result_alias = normalize_record_result(
                     normalized, rule_book, rule_product
@@ -1371,9 +1370,9 @@ class DocumentJudgePipeline:
                                and record.criteria in {"미검출", "불검출", "음성"}
                                and record.result == record.criteria)
                 evaluation = (
-                    self.judge_engine.judge_record_primary(normalized)
+                    engine.judge_record_primary(normalized)
                     if primary_tests_only or exact_label or (sp_only and missing_basis(record.criteria))
-                    else self.judge_engine.judge_record(normalized)
+                    else engine.judge_record(normalized)
                 )
                 if exact_label and evaluation.final_status == HOLD_LABEL and not evaluation.lot_judgements:
                     evaluation.final_status = PASS_LABEL
@@ -1381,11 +1380,20 @@ class DocumentJudgePipeline:
                     evaluation.source = "sp_table_exact"
                     evaluation.reason = f"SP 표의 시험기준과 시험결과가 모두 ‘{record.result}’로 일치합니다. 허가서 대조는 별도입니다."
                 if result_alias:
-                    result_normalizations.append(result_alias)
                     evaluation.reason = (evaluation.reason or "") + f"\nMD 결과 표기 사전: '{record.result}' → '{normalized.result}' ({result_alias['reason']})"
                 # UI/evidence keeps the submitted spelling even when an explicit MD alias was used.
                 evaluation.criteria, evaluation.result = record.criteria, record.result
+                return evaluation, result_alias, units, []
+
+            for evaluation, alias, units, applied in judge_ordered(
+                self.judge_engine, test_records, judge_one, progress,
+                parallel=not primary_tests_only and self.llm_client.enabled,
+            ):
                 evaluations.append(evaluation)
+                if alias:
+                    result_normalizations.append(alias)
+                unit_normalizations.extend(units)
+                priority_general_applied.extend(applied)
 
         general_method_meta = _apply_general_test_method_rules(evaluations)
         if priority_general_applied:
@@ -1443,6 +1451,13 @@ class DocumentJudgePipeline:
                 restore_policy_store(policy_store_state)
         if sp_only:
             restrict_unsubstantiated(evaluations)
+        from .albumin_checks import apply_checks
+        from copy import copy
+        def sp_comparison(record):
+            independent = copy(self.judge_engine)
+            independent.comparison_bases = {}
+            return independent.judge_record_primary(record)
+        apply_checks(policy_context, evaluations, not sp_only, policy_findings, sp_comparison)
         test_guard_audit = apply_policy_test_guards(evaluations, policy_findings)
         # Attach comparison provenance after vetoes, so a failure cannot erase it.
         for evaluation in evaluations:

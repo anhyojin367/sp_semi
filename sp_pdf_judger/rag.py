@@ -9,6 +9,9 @@ from openpyxl import load_workbook
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import linear_kernel
 
+from functools import lru_cache
+from threading import Lock
+
 from .config import RAG_DATA_DIR, UCUM_JSON_CANDIDATES, UCUM_JSONL_CANDIDATES, UCUM_XLSX_CANDIDATES
 from .utils import clean_text
 
@@ -394,3 +397,25 @@ class UcumRagStore:
                 continue
             out.append(self.docs[i])
         return out
+
+
+_reference_lock = Lock()
+
+def _reference_signature():
+    paths = [*UCUM_JSON_CANDIDATES, *UCUM_JSONL_CANDIDATES, *UCUM_XLSX_CANDIDATES,
+             *sorted(RAG_DATA_DIR.glob("*.pdf"))]
+    return tuple((str(path.resolve()), stat.st_size, stat.st_mtime_ns)
+                 for path in paths if path.is_file() for stat in (path.stat(),))
+
+
+@lru_cache(maxsize=1)
+def _reference_index(signature):
+    # Only repository reference files appear here, never submissions or permits.
+    return UcumRagStore()
+
+
+def reference_store(factory):
+    if factory is not UcumRagStore:
+        return factory()
+    with _reference_lock:
+        return _reference_index(_reference_signature())

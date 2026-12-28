@@ -1,3 +1,3 @@
 """Shared compatibility versions for persisted judgement artifacts."""
 
-JUDGEMENT_CACHE_VERSION = "sp-app-direct-bridge-v119-limit-display"
+JUDGEMENT_CACHE_VERSION = "sp-app-direct-bridge-v120-albumin-permit"

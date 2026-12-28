@@ -423,6 +423,15 @@ def _numbered_stage_value(node, siblings, records, label):
         lines = (record.content or "").splitlines()
         for i, line in enumerate(lines):
             header = [norm(c) for c in line.split("|")]
+            unit = ""
+            if stage == "원료혈장":
+                for col, name in enumerate(header):
+                    if name == "pooling일자" and "제조년월일" not in header:
+                        header[col] = "제조년월일"
+                    amount = re.fullmatch(r"제조량\((l|ml|kg|g)\)", name)
+                    if amount:
+                        header[col] = "제조량"
+                        unit = {"l": "L", "ml": "mL"}.get(amount[1], amount[1])
             if header.count("제조번호") != 1 or header.count(label) != 1 or len(header) < 2:
                 continue
             rows = []
@@ -438,6 +447,8 @@ def _numbered_stage_value(node, siblings, records, label):
             if batch in keys:
                 value = rows[keys.index(batch)][header.index(label)]
                 if value:
+                    if label == "제조량" and unit and re.fullmatch(r"[\d,.]+", value):
+                        value += " " + unit
                     candidates.append((record, value))
             elif label == "제조번호" and len(keys) == len(ids):
                 extra = [row[header.index(label)] for key, row in zip(keys, rows) if key not in ids]
@@ -711,6 +722,13 @@ def mass_balance(rule, ctx):
         value = field_value(r, rule.params["output_field"])
         output = quantity.fullmatch(value)
         content = r.content or ""
+        fractions = re.search(r"(?m)^사용된 원획분의 사용량[ \t]+([^\n]+)", content)
+        if fractions and output:
+            entries = [quantity.fullmatch(x.strip()) for x in re.split(r",\s+", fractions[1])]
+            if entries and all(entries) and len({x[2] for x in entries}) == 1 and entries[0][2] != output[2]:
+                subtotal = sum(Decimal(x[1].replace(",", "")) for x in entries)
+                missing.append(f"원획분 사용량 합계 {subtotal} {entries[0][2]}, 최종원액 제조량 {value}. 두 단위 간 환산 근거가 없어 직접 비교할 수 없습니다.")
+                continue
         start, end = rule.params["start_marker"], rule.params["end_marker"]
         if content.count(start) != 1 or content.count(end) != 1 or content.index(start) >= content.index(end):
             missing.append(f"{r.section_title}: 직접 투입 성분 목록의 시작·종료 경계")
@@ -788,12 +806,31 @@ def permit_field(rule, ctx):
                 continue
             candidates.append((norm(match[1]), {"source": "permit", "file": file, "page": page,
                                                "quote": match.group(0), "value": match[1].strip()}))
+    address = rule.params["sp_field"] == "명칭 제조사 주소"
+    if address:
+        for file, page, text in ctx.permit_pages:
+            # Compact permit form: a single manufacturer, then its address.
+            for match in re.finditer(
+                r"(?m)^[ \t]*제조소[ \t]*\r?\n([^\n]+)\n([^\n]+)\n(?=\s*최초허가일)", text
+            ):
+                if norm(match[1]) == norm(ctx.company) and norm(match[2]):
+                    candidates.append((norm(match[2]), {"source": "permit", "file": file,
+                        "page": page, "quote": match[0], "value": match[2].strip()}))
+            if "제조원소재지" not in norm(text):
+                continue
+            for match in re.finditer(r"자사제조\s+[^,\n]+?\s+대한민국\s+(.+?)\s+전공정", text, re.S):
+                candidates.append((norm(match[1]), {"source": "permit", "file": file,
+                    "page": page, "quote": match[0], "value": match[1]}))
     for r in records:
         evidence.append(ctx.evidence(r))
         value = field_value(r, rule.params["sp_field"])
         if rule.params.get("sp_pattern"):
             match = re.search(rule.params["sp_pattern"], value)
             value = match[1] if match else ""
+        if address and not value:
+            addresses = re.findall(r"(?m)^제조사[ \t]*\|[ \t]*주소[ \t]*\|[ \t]*([^\n|]+)$", r.content or "")
+            if len(addresses) == 1:
+                value = addresses[0]
         if not value or not candidates:
             missing.append(f"{r.section_title}: SP {rule.params['sp_field']} 또는 허가 기준 정보")
             continue
@@ -1114,6 +1151,10 @@ def evaluate_policies(ctx, book=None):
     book = book or RuleBook()
     findings = []
     for rule in book.rules:
+        from .rule_profile import albumin_profile
+        if rule.id in {"R07", "R08"} and albumin_profile(ctx.product) and not ctx.select(rule.selector):
+            findings.append(finding(rule, "N/A", "알부민 검토 범위에서 제외된 백신 시험입니다."))
+            continue
         if rule.products and not any(norm(p) == norm(ctx.product) for p in rule.products):
             findings.append(finding(rule, "N/A", "규칙의 대상 제품이 아닙니다."))
             continue
@@ -1132,10 +1173,14 @@ def evaluate_policies(ctx, book=None):
             # proven failing records, never apply a group failure to every test.
             # Zero comparisons can be N/A at the row level, so do not propagate
             # their generic HOLD. Duration/labelled checks emit explicit guards.
-            # Decimal reporting is audited separately and cannot override the measured value.
-            if result.status == "FAIL" and rule.operation in {
+            # SKY's reporting contract includes insufficient precision on the
+            # test card. Extra decimal places never violate that contract.
+            sky_reporting = rule.operation == "precision" and norm(ctx.product) in {
+                "스카이코비원멀티주", "스카이코비원", "skycovione"
+            }
+            if result.status == "FAIL" and (sky_reporting or rule.operation in {
                 "unit_consistency", "numeric_compare", "minimum_count", "permit_test"
-            }:
+            }):
                 from copy import copy
                 guards = []
                 for record in ctx.select(rule.selector):
@@ -1149,7 +1194,7 @@ def evaluate_policies(ctx, book=None):
                             ctx,
                             record,
                             "검수불합격",
-                            check.reason,
+                            ("표기 자릿수 부족 · " if sky_reporting else "") + check.reason,
                             "md_" + rule.operation,
                         ))
                 result.details["test_guards"] = guards

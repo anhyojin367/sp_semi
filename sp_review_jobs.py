@@ -1,6 +1,6 @@
 """Process-local, single-flight reviews; no Streamlit calls in worker threads.
 
-One worker also avoids parallel CLOVA requests across browser reruns/documents.
+One document at a time. Independent tests within it can run concurrently.
 Completed/failed attempts stay inspectable until an explicit retry or restart.
 Disk artifact identity/validation remains owned by sp_judgement_bridge.
 """
@@ -23,7 +23,7 @@ class ReviewJob:
     def progress(self, message: str) -> None:
         with self._lock:
             message = str(message)
-            if message.startswith("CLOVA "):
+            if message.startswith(("CLOVA ", "엘리스 ")):
                 self.message = " · ".join(filter(None, (self._stage_message, message)))
             else:
                 self._stage_message = self.message = message

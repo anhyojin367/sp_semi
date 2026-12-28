@@ -1267,7 +1267,7 @@ def _render_section(
     return f"""
     {section_anchor_html}
     {anchor_html}
-    <details{id_attr} open style="scroll-margin-top:95px;margin-left:{depth_px}px;border:1px solid #dbe3ea;border-radius:14px;padding:12px 16px;background:#fafcff;margin-top:12px;">
+    <details{id_attr} data-sp-section="{html_escape(_node_section_number(node))}" open style="scroll-margin-top:95px;margin-left:{depth_px}px;border:1px solid #dbe3ea;border-radius:14px;padding:12px 16px;background:#fafcff;margin-top:12px;">
       {summary_html}
       <div style="padding-top:6px;">{inner}</div>
     </details>
